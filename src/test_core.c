@@ -7,6 +7,9 @@
 #include <string.h>
 #include <wchar.h>
 #include "usn_filter_core.h"
+#define USN_HIVE_NO_FILE_CLI
+#include "usn_hive_scrub.h"
+#include "usn_artifact_clean.h"
 
 static int g_checks;
 static int g_failed;
@@ -165,7 +168,111 @@ static void test_name_helpers(void) {
     EXPECT(!usn_name_contains_folded((const usn_u16*)marker, (usn_u16)(wcslen(marker) * 2),
                                      (const usn_u16*)needle_crash, 0u),
            "empty needle matches nothing");
-    printf("ok   name helpers (unicode scan, folded substring)\n");
+    const wchar_t devpath[] = L"\\Device\\HarddiskVolume3\\Games\\Cheat\\MoonV2Loader.exe";
+    const wchar_t prefix[] = L"\\DEVICE\\HARDDISKVOLUME3\\GAMES\\CHEAT\\";
+    const wchar_t prefix_other[] = L"\\DEVICE\\HARDDISKVOLUME3\\GAMES\\CHEATX\\";
+    EXPECT(usn_prefix_match_folded((const usn_u16*)devpath, (usn_u32)wcslen(devpath),
+                                   (const usn_u16*)prefix, (usn_u32)wcslen(prefix)),
+           "device path prefix matches case-insensitively");
+    EXPECT(!usn_prefix_match_folded((const usn_u16*)devpath, (usn_u32)wcslen(devpath),
+                                    (const usn_u16*)prefix_other, (usn_u32)wcslen(prefix_other)),
+           "prefix rule is directory-boundary exact");
+    EXPECT(!usn_prefix_match_folded((const usn_u16*)devpath, (usn_u32)wcslen(devpath),
+                                    (const usn_u16*)prefix, 0u),
+           "empty prefix matches nothing");
+    const wchar_t exe_path[] = L"\\Device\\HarddiskVolume3\\Temp\\~DF12AB.tmp";
+    const wchar_t exe_upper[] = L"\\Device\\HarddiskVolume3\\Games\\MoonV2Loader.EXE";
+    const wchar_t exe_short[] = L"a.exe";
+    const wchar_t not_exe[] = L"\\Device\\HarddiskVolume3\\Games\\MoonV2.dll";
+    const wchar_t dot_exe[] = L".exe";
+    EXPECT(!usn_path_is_exe_folded((const usn_u16*)exe_path, (usn_u32)wcslen(exe_path)),
+           "temp copy path ending in .tmp is not an exe image");
+    EXPECT(usn_path_is_exe_folded((const usn_u16*)exe_upper, (usn_u32)wcslen(exe_upper)),
+           "uppercase .EXE extension accepted");
+    EXPECT(usn_path_is_exe_folded((const usn_u16*)exe_short, (usn_u32)wcslen(exe_short)),
+           "minimum 5-char a.exe accepted");
+    EXPECT(!usn_path_is_exe_folded((const usn_u16*)not_exe, (usn_u32)wcslen(not_exe)),
+           ".dll rejected");
+    EXPECT(!usn_path_is_exe_folded((const usn_u16*)dot_exe, 0u),
+           "empty length rejected");
+
+    // PE header classification: extension-agnostic exe vs DLL detection.
+    usn_u8 pe[0x100];
+    memset(pe, 0, sizeof(pe));
+    pe[0] = 'M'; pe[1] = 'Z';
+    w32(pe + 0x3C, 0x80u);
+    pe[0x80] = 'P'; pe[0x81] = 'E';
+    w16(pe + 0x80 + 22, 0x0002u); // executable image
+    EXPECT(usn_pe_is_exe_image(pe, sizeof(pe)) == 1, "PE exe detected without .exe extension");
+    w16(pe + 0x80 + 22, 0x2002u); // DLL
+    EXPECT(usn_pe_is_exe_image(pe, sizeof(pe)) == 0, "PE DLL rejected");
+    w16(pe + 0x80 + 22, 0x0000u);
+    EXPECT(usn_pe_is_exe_image(pe, sizeof(pe)) == 0, "non-executable PE image rejected");
+    w32(pe + 0x3C, 0xFFFFu);
+    EXPECT(usn_pe_is_exe_image(pe, sizeof(pe)) == 0, "out-of-range e_lfanew rejected");
+    w32(pe + 0x3C, 0x80u);
+    pe[0] = 'X';
+    EXPECT(usn_pe_is_exe_image(pe, sizeof(pe)) == 0, "bad MZ rejected");
+    EXPECT(usn_pe_is_exe_image(NULL, sizeof(pe)) == 0, "null image rejected");
+    EXPECT(usn_pe_is_exe_image(pe, 0x40) == 0, "truncated image rejected");
+
+    // LDR name pair validation before zeroing.
+    const wchar_t ldr_full[] = L"\\SystemRoot\\System32\\drivers\\usnshield.sys";
+    const wchar_t ldr_base[] = L"usnshield.sys";
+    EXPECT(usn_ldr_names_valid((const usn_u16*)ldr_full, (usn_u32)(wcslen(ldr_full) * 2),
+                               (const usn_u16*)ldr_base, (usn_u32)(wcslen(ldr_base) * 2)) == 1,
+           "valid \\SystemRoot full/base .sys pair accepted");
+    const wchar_t ldr_upper[] = L"USNSHIELD.SYS";
+    EXPECT(usn_ldr_names_valid((const usn_u16*)ldr_full, (usn_u32)(wcslen(ldr_full) * 2),
+                               (const usn_u16*)ldr_upper, (usn_u32)(wcslen(ldr_upper) * 2)) == 1,
+           "LDR base match is case-insensitive");
+    const wchar_t ldr_other[] = L"ntoskrnl.sys";
+    EXPECT(usn_ldr_names_valid((const usn_u16*)ldr_full, (usn_u32)(wcslen(ldr_full) * 2),
+                               (const usn_u16*)ldr_other, (usn_u32)(wcslen(ldr_other) * 2)) == 0,
+           "base not matching full tail rejected");
+    const wchar_t ldr_dll_path[] = L"\\SystemRoot\\System32\\drivers\\usnshield.dll";
+    EXPECT(usn_ldr_names_valid((const usn_u16*)ldr_dll_path, (usn_u32)(wcslen(ldr_dll_path) * 2),
+                               (const usn_u16*)ldr_base, (usn_u32)(wcslen(ldr_base) * 2)) == 0,
+           "non-.sys full name rejected");
+    const wchar_t ldr_noslash[] = L"C:\\Windows\\System32\\drivers\\usnshield.sys";
+    EXPECT(usn_ldr_names_valid((const usn_u16*)ldr_noslash, (usn_u32)(wcslen(ldr_noslash) * 2),
+                               (const usn_u16*)ldr_base, (usn_u32)(wcslen(ldr_base) * 2)) == 1,
+           "full path with backslashes accepted");
+    const wchar_t ldr_base_slash[] = L"drivers\\usnshield.sys";
+    EXPECT(usn_ldr_names_valid((const usn_u16*)ldr_full, (usn_u32)(wcslen(ldr_full) * 2),
+                               (const usn_u16*)ldr_base_slash, (usn_u32)(wcslen(ldr_base_slash) * 2)) == 0,
+           "base name containing separator rejected");
+    EXPECT(usn_ldr_names_valid((const usn_u16*)ldr_full, (usn_u32)(wcslen(ldr_full) * 2) - 1u,
+                               (const usn_u16*)ldr_base, (usn_u32)(wcslen(ldr_base) * 2)) == 0,
+           "odd byte length rejected");
+    EXPECT(usn_ldr_names_valid((const usn_u16*)ldr_full, 0x402u,
+                               (const usn_u16*)ldr_base, (usn_u32)(wcslen(ldr_base) * 2)) == 0,
+           "oversized name rejected");
+
+    // Drive-letter alias resolution.
+    const usn_u16 tgt_c[] = { '\\','D','E','V','I','C','E','\\','H','A','R','D','D','I','S','K','V','O','L','U','M','E','3' };
+    const usn_u16 *targets[26];
+    usn_u32 tlens[26];
+    memset(targets, 0, sizeof(targets));
+    memset(tlens, 0, sizeof(tlens));
+    targets[2] = tgt_c; tlens[2] = 23u;
+    const wchar_t dos_path[] = L"c:\\Games\\Cheat\\Loader.exe";
+    usn_u16 resolved[64];
+    usn_u32 rchars = 0;
+    EXPECT(usn_drive_alias_resolve((const usn_u16*)dos_path, (usn_u32)wcslen(dos_path), targets, tlens,
+                                   resolved, 64, &rchars) == 1, "C: alias resolves");
+    const wchar_t expect_path[] = L"\\DEVICE\\HARDDISKVOLUME3\\GAMES\\CHEAT\\LOADER.EXE";
+    EXPECT(rchars == wcslen(expect_path) &&
+           wmemcmp((const wchar_t*)resolved, expect_path, rchars) == 0, "alias target folded and joined");
+    const wchar_t bad_drive[] = L"Q:\\x.exe";
+    EXPECT(usn_drive_alias_resolve((const usn_u16*)bad_drive, (usn_u32)wcslen(bad_drive), targets, tlens,
+                                   resolved, 64, &rchars) == 0, "unmounted drive alias rejected");
+    const wchar_t relative[] = L"Games\\x.exe";
+    EXPECT(usn_drive_alias_resolve((const usn_u16*)relative, (usn_u32)wcslen(relative), targets, tlens,
+                                   resolved, 64, &rchars) == 0, "relative path rejected");
+    EXPECT(usn_drive_alias_resolve((const usn_u16*)dos_path, (usn_u32)wcslen(dos_path), targets, tlens,
+                                   resolved, 8, &rchars) == 0, "small output cap rejected");
+    printf("ok   name helpers (unicode scan, folded substring, path prefix, exe extension, PE header, LDR names, drive alias)\n");
 }
 
 static void test_parse_v2(void) {
@@ -564,6 +671,507 @@ static void test_mft_record_scan(void) {
     printf("ok   raw MFT FILE record scan\n");
 }
 
+// ---- synthetic regf hive for the offline BAM hive scrubber --------------------------------
+// Layout mirrors tools/gen_bam_hive.py: hbin at 0x1000 (0x20-byte header), cells 8-byte aligned,
+// nk (ASCII flag 0x20), lf subkey lists, vk (ASCII flag 1), inline + external data cells.
+//   Select\Current = 1
+//   ControlSet001\Services\bam\State\UserSettings\S-1-5-21-1
+//       \Device\HarddiskVolume3\Games\Free Fire\Phantom.exe   (policy match, ordinary data)
+//       \Device\HarddiskVolume3\Games\Free Fire\keep_me.exe   (kept)
+static usn_u8 g_hive[0x8000];
+static size_t g_hive_pos;
+static size_t g_hive_end;
+
+static usn_u32 hcell(const void* payload, size_t len) {
+    while ((0x1000u + g_hive_pos) % 8u != 0) g_hive_pos++;
+    size_t size = (4u + len + 7u) & ~7u;
+    if (size < 8u) size = 8u;
+    usn_u32 off = (usn_u32)g_hive_pos;
+    usn_i32 neg = -(usn_i32)size;
+    memcpy(g_hive + 0x1000u + g_hive_pos, &neg, 4);
+    memcpy(g_hive + 0x1000u + g_hive_pos + 4, payload, len);
+    memset(g_hive + 0x1000u + g_hive_pos + 4 + len, 0, size - 4u - len);
+    g_hive_pos += size;
+    if (g_hive_pos > g_hive_end) g_hive_end = g_hive_pos;
+    return off;
+}
+
+static usn_u32 hn_k(const char* name, usn_u32 skc, usn_u32 skl, usn_u32 vc, usn_u32 vl) {
+    usn_u8 b[0x4C + 96];
+    memset(b, 0, sizeof(b));
+    size_t n = strlen(name);
+    b[0] = 'n'; b[1] = 'k';
+    w16(b + 2, 0x20u);
+    w32(b + 0x14, skc);
+    w32(b + 0x1C, skl);
+    w32(b + 0x24, vc);
+    w32(b + 0x28, vl);
+    w16(b + 0x48, (usn_u16)n);
+    memcpy(b + 0x4C, name, n);
+    return hcell(b, 0x4C + n);
+}
+
+static usn_u32 hn_vk(const char* name, const usn_u8* data, usn_u32 dlen, usn_u32 dtype, int inline_data) {
+    usn_u8 b[0x14 + 128];
+    memset(b, 0, sizeof(b));
+    size_t n = strlen(name);
+    usn_u32 doff;
+    usn_u32 dsize;
+    if (inline_data) {
+        dsize = 0x80000000u | dlen;
+        usn_u32 v = 0;
+        memcpy(&v, data, dlen);
+        doff = v;
+    } else {
+        dsize = dlen;
+        doff = hcell(data, dlen);
+    }
+    b[0] = 'v'; b[1] = 'k';
+    w16(b + 2, (usn_u16)n);
+    w32(b + 4, dsize);
+    w32(b + 8, doff);
+    w32(b + 0xC, dtype);
+    w16(b + 0x10, 0x0001u); // ASCII name
+    memcpy(b + 0x14, name, n);
+    return hcell(b, 0x14 + n);
+}
+
+static usn_u32 hn_list(const usn_u32* offs, usn_u32 n, int lf) {
+    usn_u8 b[4 + 8 * 16];
+    memset(b, 0, sizeof(b));
+    b[0] = (usn_u8)(lf ? 'l' : 0);
+    b[1] = (usn_u8)(lf ? 'f' : 0);
+    w16(b + 2, (usn_u16)n);
+    for (usn_u32 i = 0; i < n; ++i) w32(b + 4 + i * (lf ? 8u : 4u), offs[i]);
+    return hcell(b, 4u + n * (lf ? 8u : 4u));
+}
+
+// Value lists are a raw array of u32 vk offsets (no signature or count header).
+static usn_u32 hn_vlist(const usn_u32* offs, usn_u32 n) {
+    usn_u8 b[4 * 16];
+    for (usn_u32 i = 0; i < n; ++i) w32(b + i * 4, offs[i]);
+    return hcell(b, (size_t)n * 4u);
+}
+
+static usn_u32 hn_lf1(usn_u32 child) { return hn_list(&child, 1, 1); }
+
+static size_t hive_build(void) {
+    memset(g_hive, 0, sizeof(g_hive));
+    g_hive_pos = 0x20u; // after hbin header
+    g_hive_end = 0x20u;
+    static const char k_phantom[] = "\\Device\\HarddiskVolume3\\Games\\Free Fire\\Phantom.exe";
+    static const char k_keep[] = "\\Device\\HarddiskVolume3\\Games\\Free Fire\\keep_me.exe";
+    usn_u8 ftd[8];
+    w64(ftd, 132000000000000000ULL);
+    usn_u32 v_phantom = hn_vk(k_phantom, ftd, 8, 11, 0);
+    usn_u32 v_keep = hn_vk(k_keep, ftd, 8, 11, 0);
+    usn_u32 vlist[2] = { v_phantom, v_keep };
+    usn_u32 vl = hn_vlist(vlist, 2);
+    usn_u32 sid = hn_k("S-1-5-21-1", 0, USN_HIVE_NIL, 2, vl);
+    usn_u32 us = hn_k("UserSettings", 1, hn_lf1(sid), 0, USN_HIVE_NIL);
+    usn_u32 st = hn_k("State", 1, hn_lf1(us), 0, USN_HIVE_NIL);
+    usn_u32 bam = hn_k("bam", 1, hn_lf1(st), 0, USN_HIVE_NIL);
+    usn_u32 svc = hn_k("Services", 1, hn_lf1(bam), 0, USN_HIVE_NIL);
+    usn_u32 cs1 = hn_k("ControlSet001", 1, hn_lf1(svc), 0, USN_HIVE_NIL);
+    usn_u8 one[4];
+    w32(one, 1);
+    usn_u32 v_cur = hn_vk("Current", one, 4, 4, 1);
+    usn_u32 sel = hn_k("Select", 0, USN_HIVE_NIL, 1, hn_vlist(&v_cur, 1));
+    usn_u32 root_list[2] = { cs1, sel };
+    usn_u32 root = hn_k("ROOT", 2, hn_list(root_list, 2, 1), 0, USN_HIVE_NIL);
+    size_t hbin_size = g_hive_end;
+    // Pad the hbin to a 0x1000 multiple with a trailing free cell.
+    size_t total = 0x1000u + hbin_size;
+    size_t padded = (total + 0xFFFu) & ~0xFFFu;
+    size_t rem = padded - total;
+    if (rem != 0 && rem < 8u) { padded += 0x1000u; rem = padded - total; }
+    if (rem != 0) {
+        usn_i32 free_size = (usn_i32)rem;
+        memcpy(g_hive + total, &free_size, 4);
+    }
+    hbin_size = padded - 0x1000u;
+    memcpy(g_hive + 0x1000u, "hbin", 4);
+    w32(g_hive + 0x1000u + 4, 0);
+    w32(g_hive + 0x1000u + 8, (usn_u32)hbin_size);
+    memcpy(g_hive, "regf", 4);
+    w32(g_hive + 4, 1);
+    w32(g_hive + 8, 1);
+    w32(g_hive + 0x14, 1);
+    w32(g_hive + 0x18, 5);
+    w32(g_hive + 0x1C, 1);
+    w32(g_hive + 0x20, 1);
+    w32(g_hive + 0x24, root);
+    w32(g_hive + 0x28, (usn_u32)hbin_size);
+    w32(g_hive + 0x2C, 1);
+    return padded;
+}
+
+static int hive_has_bytes(const usn_u8* hay, size_t n, const void* needle, size_t k) {
+    for (size_t i = 0; i + k <= n; ++i) {
+        if (memcmp(hay + i, needle, k) == 0) return 1;
+    }
+    return 0;
+}
+
+static void test_hive_scrub(void) {
+    size_t total = hive_build();
+    // Compute the base-block checksum over the assembled buffer.
+    usn_hive h;
+    memset(&h, 0, sizeof(h));
+    h.d = g_hive;
+    h.len = total;
+    usn_hive_finalize(&h);
+
+    static const char k_base[] = "Phantom.exe"; // basename stored inside the BAM value name
+    const size_t k_blen = sizeof(k_base) - 1u;
+    usn_u8 asc[16];
+    for (size_t i = 0; i < k_blen; ++i) asc[i] = (usn_u8)k_base[i];
+    usn_u8 u16[32];
+    for (size_t i = 0; i < k_blen; ++i) { u16[i * 2] = asc[i]; u16[i * 2 + 1] = 0; }
+    EXPECT(hive_has_bytes(g_hive, total, asc, k_blen) == 1, "synthetic hive contains Phantom.exe before scrub");
+
+    EXPECT(usn_hive_open_mem(&h, g_hive, total, 0) == 1, "synthetic hive parses as regf");
+    usn_hive_policy policy;
+    usn_hive_policy_build(&policy, L"Phantom.exe", NULL, 1);
+    usn_hive_scrub_result dry;
+    EXPECT(usn_hive_scrub_mem(&h, L"auto", &policy, 0, 1, 0, &dry, NULL, 0) == 1, "dry-run scrub resolves Select\\Current");
+    EXPECT(dry.matched == 1 && dry.dry_run == 1, "dry-run finds exactly one matching value");
+    EXPECT(hive_has_bytes(g_hive, total, asc, k_blen) == 1, "dry-run writes nothing");
+
+    usn_hive_scrub_result res;
+    EXPECT(usn_hive_scrub_mem(&h, L"auto", &policy, 0, 0, 0, &res, NULL, 0) == 1, "scrub completes on synthetic hive");
+    EXPECT(res.matched == 1 && res.removed == 1 && res.kept == 1, "scrub removes the match and keeps the other value");
+    EXPECT(hive_has_bytes(g_hive, total, asc, k_blen) == 0 && hive_has_bytes(g_hive, total, u16, k_blen * 2) == 0,
+           "removed name is gone from raw bytes after zero_free_cells");
+    EXPECT(hive_has_bytes(g_hive, total, "keep_me.exe", 12) == 1, "non-matching value survives");
+
+    // Re-open the mutated buffer: the hive must still parse and report zero matches.
+    usn_hive vh;
+    EXPECT(usn_hive_open_mem(&vh, g_hive, total, 0) == 1, "scrubbed hive still parses");
+    WCHAR rel[256];
+    usn_u32 vnk = USN_HIVE_NIL;
+    EXPECT(usn_hive_resolve_bam_key(&vh, L"auto", rel, 256u, &vnk) == 1 && vnk != USN_HIVE_NIL,
+           "BAM key resolves after scrub");
+    int left = -1;
+    EXPECT(usn_hive_count_matching(&vh, vnk, &policy, &left) == 1 && left == 0, "zero policy matches remain after scrub");
+    usn_hive vh2;
+    EXPECT(usn_hive_open_mem(&vh2, g_hive, total, 0) == 1 && usn_hive_count_matching(&vh2, vnk, &policy, &left) == 1 && left == 0,
+           "no hidden residue via second pass");
+
+    // A policy matching nothing removes nothing (kept count preserved).
+    usn_hive_policy empty;
+    usn_hive_policy_build(&empty, L"does_not_exist.exe", NULL, 1);
+    usn_hive_scrub_result none;
+    EXPECT(usn_hive_scrub_mem(&vh, L"auto", &empty, 0, 1, 0, &none, NULL, 0) == 1 && none.matched == 0 && none.kept == 1,
+           "policy with no match reports kept=1, matched=0");
+
+    // Malformed hive: truncated bins size must be rejected.
+    g_hive[0x28] = 0xFF; g_hive[0x29] = 0xFF; g_hive[0x2A] = 0xFF; g_hive[0x2B] = 0x7F;
+    usn_hive bad;
+    EXPECT(usn_hive_open_mem(&bad, g_hive, total, 0) == 0, "oversized bins_size is rejected");
+    printf("ok   offline BAM hive scrub (synthetic regf)\n");
+}
+
+// ---- synthetic Amcache.hve layout for the non-BAM hive cleaner ------------------------------
+//   Root\InventoryApplicationFile\11111111  (LowerCaseLongPath = ...\Phantom.exe)       match
+//   Root\InventoryApplicationFile\22222222  (LowerCaseLongPath = ...\keep_me.exe)       kept
+//   Root\File\<volume>\0000000000000001      (Name = ...\MoonV2Loader.exe)              match
+//   Root\File\<volume>\0000000000000002      (Name = ...\keep_me.exe)                   kept
+static size_t put_utf16_ascii(usn_u8* out, size_t cap, const char* ascii) {
+    size_t n = strlen(ascii);
+    if ((n + 1) * 2 > cap) return 0;
+    for (size_t i = 0; i <= n; ++i) { out[i * 2] = (usn_u8)ascii[i]; out[i * 2 + 1] = 0; }
+    return (n + 1) * 2;
+}
+
+static size_t hive_build_amcache(void) {
+    memset(g_hive, 0, sizeof(g_hive));
+    g_hive_pos = 0x20u;
+    g_hive_end = 0x20u;
+    usn_u8 u16[256];
+    size_t dl;
+
+    dl = put_utf16_ascii(u16, sizeof(u16), "\\Device\\HarddiskVolume3\\Games\\Free Fire\\Phantom.exe");
+    usn_u32 vp = hn_vk("LowerCaseLongPath", u16, (usn_u32)dl, 1, 0);
+    usn_u32 lp = hn_vlist(&vp, 1);
+    usn_u32 e_phantom = hn_k("11111111", 0, USN_HIVE_NIL, 1, lp);
+    dl = put_utf16_ascii(u16, sizeof(u16), "\\Device\\HarddiskVolume3\\Games\\Free Fire\\keep_me.exe");
+    usn_u32 vk = hn_vk("LowerCaseLongPath", u16, (usn_u32)dl, 1, 0);
+    usn_u32 lk = hn_vlist(&vk, 1);
+    usn_u32 e_keep = hn_k("22222222", 0, USN_HIVE_NIL, 1, lk);
+    usn_u32 inv_children[2] = { e_phantom, e_keep };
+    usn_u32 inv = hn_k("InventoryApplicationFile", 1, hn_list(inv_children, 2, 1), 0, USN_HIVE_NIL);
+
+    dl = put_utf16_ascii(u16, sizeof(u16), "\\Device\\HarddiskVolume3\\Games\\MoonV2Loader.exe");
+    usn_u32 vn1 = hn_vk("Name", u16, (usn_u32)dl, 1, 0);
+    usn_u32 ln1 = hn_vlist(&vn1, 1);
+    usn_u32 f1 = hn_k("0000000000000001", 0, USN_HIVE_NIL, 1, ln1);
+    dl = put_utf16_ascii(u16, sizeof(u16), "\\Device\\HarddiskVolume3\\Games\\keep_me.exe");
+    usn_u32 vn2 = hn_vk("Name", u16, (usn_u32)dl, 1, 0);
+    usn_u32 ln2 = hn_vlist(&vn2, 1);
+    usn_u32 f2 = hn_k("0000000000000002", 0, USN_HIVE_NIL, 1, ln2);
+    usn_u32 vol_children[2] = { f1, f2 };
+    usn_u32 vol = hn_k("00000000-0000-0000-0000-000000000000", 1, hn_list(vol_children, 2, 1), 0, USN_HIVE_NIL);
+    usn_u32 file_key = hn_k("File", 1, hn_lf1(vol), 0, USN_HIVE_NIL);
+    usn_u32 root_children[2] = { inv, file_key };
+    usn_u32 root_sub = hn_k("Root", 2, hn_list(root_children, 2, 1), 0, USN_HIVE_NIL);
+    usn_u32 root = hn_k("ROOT", 1, hn_lf1(root_sub), 0, USN_HIVE_NIL);
+
+    size_t hbin_size = g_hive_end;
+    size_t total = 0x1000u + hbin_size;
+    size_t padded = (total + 0xFFFu) & ~0xFFFu;
+    size_t rem = padded - total;
+    if (rem != 0 && rem < 8u) { padded += 0x1000u; rem = padded - total; }
+    if (rem != 0) {
+        usn_i32 free_size = (usn_i32)rem;
+        memcpy(g_hive + total, &free_size, 4);
+    }
+    hbin_size = padded - 0x1000u;
+    memcpy(g_hive + 0x1000u, "hbin", 4);
+    w32(g_hive + 0x1000u + 4, 0);
+    w32(g_hive + 0x1000u + 8, (usn_u32)hbin_size);
+    memcpy(g_hive, "regf", 4);
+    w32(g_hive + 4, 1);
+    w32(g_hive + 8, 1);
+    w32(g_hive + 0x14, 1);
+    w32(g_hive + 0x18, 5);
+    w32(g_hive + 0x1C, 1);
+    w32(g_hive + 0x20, 1);
+    w32(g_hive + 0x24, root);
+    w32(g_hive + 0x28, (usn_u32)hbin_size);
+    w32(g_hive + 0x2C, 1);
+    return padded;
+}
+
+static size_t put_rd_binary(usn_u8* out, const char* ascii) {
+    size_t n = strlen(ascii);
+    out[0] = (usn_u8)(n & 0xFF);
+    out[1] = (usn_u8)((n >> 8) & 0xFF);
+    put_utf16_ascii(out + 2, 240, ascii);
+    return 2u + (n + 1u) * 2u;
+}
+
+static void test_artifact_clean(void) {
+    // --- pure matching helpers ---
+    {
+        usn_hive_policy named;
+        usn_hive_policy_build(&named, L"Phantom.exe,keep_me.exe", NULL, 1);
+        WCHAR enc[256], dec[256];
+        usn_clean_rot13_wide(L"C:\\Games\\Free Fire\\Phantom.exe", enc, 256);
+        usn_clean_rot13_wide(enc, dec, 256);
+        EXPECT(wcscmp(dec, L"C:\\Games\\Free Fire\\Phantom.exe") == 0, "ROT13 round-trips a path");
+        EXPECT(usn_clean_match_rot13(&named, enc) == 1, "ROT13 value name matches policy");
+        usn_clean_rot13_wide(L"C:\\Windows\\notepad.exe", enc, 256);
+        EXPECT(usn_clean_match_rot13(&named, enc) == 0, "ROT13 benign value name does not match");
+        EXPECT(usn_clean_match_mui(&named, L"C:\\Games\\Phantom.exe.FriendlyAppName") == 1,
+               "MUICache FriendlyAppName suffix stripped for matching");
+        EXPECT(usn_clean_match_mui(&named, L"C:\\Windows\\notepad.exe.FriendlyAppName") == 0,
+               "MUICache benign value does not match");
+        WCHAR exe[64];
+        EXPECT(usn_clean_prefetch_exe(L"MOONV2LOADER-1A2B3C4D.pf", exe, 64) == 1 &&
+               wcscmp(exe, L"MOONV2LOADER") == 0, "prefetch name strips -hash and .pf");
+        EXPECT(usn_clean_prefetch_exe(L"NOTEPAD-ABCD1234.pf.pf", exe, 64) == 1 &&
+               wcscmp(exe, L"NOTEPAD") == 0, "prefetch name handles doubled .pf");
+        usn_hive_policy preset;
+        usn_hive_policy_build(&preset, NULL, NULL, 0);
+        EXPECT(usn_clean_match_prefetch(&preset, L"MOONV2LOADER-1A2B3C4D.pf") == 1,
+               "preset substring matches MOONV2LOADER prefetch");
+        EXPECT(usn_clean_match_prefetch(&preset, L"NOTEPAD-ABCD1234.pf") == 0,
+               "benign prefetch does not match preset");
+    }
+
+    // --- content scan helpers (UTF-16LE + ANSI) ---
+    {
+        usn_hive_policy preset;
+        usn_hive_policy_build(&preset, NULL, NULL, 0);
+        const char* wide_src = "C:\\Games\\MoonV2Loader.exe";
+        usn_u8 wbuf[128];
+        size_t wl = put_utf16_ascii(wbuf, sizeof(wbuf), wide_src);
+        WCHAR hit[USN_HIVE_POLICY_ENTRY_CAP];
+        EXPECT(usn_clean_buf_hit(&preset, wbuf, wl, hit, USN_HIVE_POLICY_ENTRY_CAP) == 1,
+               "UTF-16LE loader path hits content scan");
+        const char* ansi = "junk C:\\Games\\phantom.dll junk";
+        EXPECT(usn_clean_buf_hit(&preset, (const usn_u8*)ansi, strlen(ansi), hit, USN_HIVE_POLICY_ENTRY_CAP) == 1,
+               "ANSI phantom path hits content scan");
+        const char* clean = "hello world, nothing to see here";
+        EXPECT(usn_clean_buf_hit(&preset, (const usn_u8*)clean, strlen(clean), hit, USN_HIVE_POLICY_ENTRY_CAP) == 0,
+               "benign content does not hit content scan");
+    }
+
+    // --- directory cleaner + content scan on temp files ---
+    {
+        WCHAR tmp[MAX_PATH];
+        if (GetTempPathW((DWORD)(sizeof(tmp) / sizeof(tmp[0])), tmp) == 0) tmp[0] = 0;
+        WCHAR dir[1024];
+        swprintf(dir, sizeof(dir) / sizeof(dir[0]), L"%lsusn_clean_test_%lu", tmp, (unsigned long)GetCurrentProcessId());
+        CreateDirectoryW(dir, NULL);
+        WCHAR p1[1024], p2[1024], p3[1024], p4[1024];
+        swprintf(p1, 1024, L"%ls\\a.automaticDestinations-ms", dir);
+        swprintf(p2, 1024, L"%ls\\b.lnk", dir);
+        swprintf(p3, 1024, L"%ls\\c.lnk", dir);
+        swprintf(p4, 1024, L"%ls\\MoonV2Loader.exe", dir);
+        HANDLE f = CreateFileW(p1, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+        usn_u8 u16[128];
+        size_t ul = put_utf16_ascii(u16, sizeof(u16), "C:\\Games\\MoonV2Loader.exe");
+        DWORD wr = 0;
+        if (f != INVALID_HANDLE_VALUE) { WriteFile(f, u16, (DWORD)ul, &wr, NULL); CloseHandle(f); }
+        f = CreateFileW(p2, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (f != INVALID_HANDLE_VALUE) { WriteFile(f, "xx phantom yy", 13, &wr, NULL); CloseHandle(f); }
+        f = CreateFileW(p3, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (f != INVALID_HANDLE_VALUE) { WriteFile(f, "totally benign", 14, &wr, NULL); CloseHandle(f); }
+        f = CreateFileW(p4, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (f != INVALID_HANDLE_VALUE) CloseHandle(f);
+        usn_hive_policy preset;
+        usn_hive_policy_build(&preset, NULL, NULL, 0);
+
+        int m = 0, d = 0, e = 0;
+        int ok = usn_clean_dir_scan(dir, L"*.lnk", &preset, 1, 0, &m, &d, &e);
+        EXPECT(ok == 1 && m == 1 && d == 1 && e == 0, "lnk content scan dry-run matches phantom only");
+        EXPECT(GetFileAttributesW(p2) != INVALID_FILE_ATTRIBUTES, "dry-run leaves lnk file in place");
+        ok = usn_clean_dir_scan(dir, L"*.lnk", &preset, 0, 0, &m, &d, &e);
+        EXPECT(ok == 1 && m == 1 && d == 1 && e == 0, "lnk content scan apply deletes phantom lnk");
+        EXPECT(GetFileAttributesW(p2) == INVALID_FILE_ATTRIBUTES, "matching lnk deleted");
+        EXPECT(GetFileAttributesW(p3) != INVALID_FILE_ATTRIBUTES, "benign lnk kept");
+        ok = usn_clean_dir(dir, L"*.exe", &preset, USN_CLEAN_MODE_NAME, 1, &m, &d, &e);
+        EXPECT(ok == 1 && m == 1 && d == 1 && e == 0, "dir cleaner dry-run matches MoonV2Loader.exe");
+        ok = usn_clean_dir(dir, L"*.exe", &preset, USN_CLEAN_MODE_NAME, 0, &m, &d, &e);
+        EXPECT(ok == 1 && m == 1 && d == 1 && e == 0 && GetFileAttributesW(p4) == INVALID_FILE_ATTRIBUTES,
+               "dir cleaner apply deletes loader exe");
+        DeleteFileW(p1);
+        DeleteFileW(p3);
+        RemoveDirectoryW(dir);
+    }
+
+    // --- registry cleaner: UserAssist ROT13 walk ---
+    {
+        WCHAR base[160];
+        swprintf(base, 160, L"Software\\UsnShieldCleanTest_%lu", (unsigned long)GetCurrentProcessId());
+        RegDeleteTreeW(HKEY_CURRENT_USER, base);
+        WCHAR count_path[256];
+        swprintf(count_path, 256, L"%ls\\{TESTGUID}\\Count", base);
+        HKEY k = NULL;
+        EXPECT(RegCreateKeyExW(HKEY_CURRENT_USER, count_path, 0, NULL, 0, KEY_ALL_ACCESS, NULL, &k, NULL) == ERROR_SUCCESS,
+               "scratch UserAssist key created");
+        WCHAR enc_bad[256], enc_good[256];
+        usn_clean_rot13_wide(L"C:\\Games\\Phantom.exe", enc_bad, 256);
+        usn_clean_rot13_wide(L"C:\\Windows\\notepad.exe", enc_good, 256);
+        const wchar_t* one = L"1";
+        if (k != NULL) {
+            RegSetValueExW(k, enc_bad, 0, REG_SZ, (const BYTE*)one, 4);
+            RegSetValueExW(k, enc_good, 0, REG_SZ, (const BYTE*)one, 4);
+            RegCloseKey(k);
+        }
+        usn_hive_policy named;
+        usn_hive_policy_build(&named, L"Phantom.exe", NULL, 1);
+        int m = 0, d = 0, e = 0;
+        int r = usn_clean_reg_walk(HKEY_CURRENT_USER, base, &named, USN_CLEAN_MODE_ROT13, 2, 1, 0, &m, &d, &e);
+        EXPECT(r == 1 && m == 1 && d == 1 && e == 0, "UserAssist dry-run walk finds one ROT13 match");
+        WCHAR val[4];
+        DWORD vl = sizeof(val);
+        EXPECT(RegGetValueW(HKEY_CURRENT_USER, count_path, enc_bad, RRF_RT_REG_SZ, NULL, val, &vl) == ERROR_SUCCESS,
+               "dry-run leaves ROT13 value present");
+        m = d = e = 0;
+        r = usn_clean_reg_walk(HKEY_CURRENT_USER, base, &named, USN_CLEAN_MODE_ROT13, 2, 0, 0, &m, &d, &e);
+        EXPECT(r == 1 && m == 1 && d == 1 && e == 0, "UserAssist apply walk deletes one ROT13 match");
+        EXPECT(RegGetValueW(HKEY_CURRENT_USER, count_path, enc_bad, RRF_RT_REG_SZ, NULL, val, &vl) == ERROR_FILE_NOT_FOUND,
+               "matching ROT13 value deleted");
+        EXPECT(RegGetValueW(HKEY_CURRENT_USER, count_path, enc_good, RRF_RT_REG_SZ, NULL, val, &vl) == ERROR_SUCCESS,
+               "benign ROT13 value kept");
+        RegDeleteTreeW(HKEY_CURRENT_USER, base);
+    }
+
+    // --- registry cleaner: RecentDocs binary data + MRUListEx update ---
+    {
+        WCHAR rd[160];
+        swprintf(rd, 160, L"Software\\UsnShieldCleanTestRD_%lu", (unsigned long)GetCurrentProcessId());
+        RegDeleteTreeW(HKEY_CURRENT_USER, rd);
+        HKEY k = NULL;
+        EXPECT(RegCreateKeyExW(HKEY_CURRENT_USER, rd, 0, NULL, 0, KEY_ALL_ACCESS, NULL, &k, NULL) == ERROR_SUCCESS,
+               "scratch RecentDocs key created");
+        if (k != NULL) {
+            usn_u8 b0[128], b1[128];
+            size_t l0 = put_rd_binary(b0, "C:\\Games\\Phantom.exe");
+            size_t l1 = put_rd_binary(b1, "C:\\Games\\keep_me.exe");
+            RegSetValueExW(k, L"0", 0, REG_BINARY, b0, (DWORD)l0);
+            RegSetValueExW(k, L"1", 0, REG_BINARY, b1, (DWORD)l1);
+            DWORD mru[3] = { 0, 1, 0xFFFFFFFFu };
+            RegSetValueExW(k, L"MRUListEx", 0, REG_BINARY, (const BYTE*)mru, sizeof(mru));
+            RegCloseKey(k);
+        }
+        usn_hive_policy named;
+        usn_hive_policy_build(&named, L"Phantom.exe", NULL, 1);
+        int m = 0, d = 0, e = 0;
+        int r = usn_clean_reg_walk(HKEY_CURRENT_USER, rd, &named, USN_CLEAN_MODE_DATA, 0, 0, 0, &m, &d, &e);
+        EXPECT(r == 1 && m == 1 && d == 1 && e == 0, "RecentDocs walk deletes binary-data match");
+        DWORD mru_after[8];
+        DWORD ml = sizeof(mru_after);
+        LONG mr = RegGetValueW(HKEY_CURRENT_USER, rd, L"MRUListEx", RRF_RT_REG_BINARY, NULL, mru_after, &ml);
+        EXPECT(mr == ERROR_SUCCESS && ml == 8u && mru_after[0] == 1u && mru_after[1] == 0xFFFFFFFFu,
+               "MRUListEx reindexed after deleting RecentDocs value");
+        BYTE val[256];
+        DWORD vl = sizeof(val);
+        EXPECT(RegGetValueW(HKEY_CURRENT_USER, rd, L"0", RRF_RT_REG_BINARY, NULL, val, &vl) == ERROR_FILE_NOT_FOUND,
+               "matched RecentDocs value deleted");
+        vl = sizeof(val);
+        EXPECT(RegGetValueW(HKEY_CURRENT_USER, rd, L"1", RRF_RT_REG_BINARY, NULL, val, &vl) == ERROR_SUCCESS,
+               "unmatched RecentDocs value kept");
+        RegDeleteTreeW(HKEY_CURRENT_USER, rd);
+    }
+
+    // --- BAM baseline helpers + staged-name matcher ---
+    {
+        usn_u64 now = 133000000000000000ULL;
+        usn_u64 uptime_ms = 3600ULL * 1000ULL; // one hour
+        usn_u64 seed = usn_clean_bam_seed_time(now, uptime_ms);
+        usn_u64 week = 7ULL * 86400ULL * 10000000ULL;
+        EXPECT(seed == now - uptime_ms * 10000ULL - week, "BAM seed time is one week before last logon");
+        usn_u8 blob[8];
+        usn_clean_put_u64le(blob, 100);
+        EXPECT(usn_clean_bam_value_older(blob, 8, 200) == 1, "BAM value 100 is older than logon 200");
+        usn_clean_put_u64le(blob, 300);
+        EXPECT(usn_clean_bam_value_older(blob, 8, 200) == 0, "BAM value 300 is not older than logon 200");
+        EXPECT(usn_clean_bam_value_older(blob, 4, 200) == 0, "short BAM value is not treated as a timestamp");
+        EXPECT(usn_clean_is_staged_name(L"0123456789ABCDEF.sys") == 1, "16-hex .sys recognized as staged driver");
+        EXPECT(usn_clean_is_staged_name(L"0123456789ABCDE.sys") == 0, "15-hex name not staged");
+        EXPECT(usn_clean_is_staged_name(L"0123456789ABCDEF.exe") == 0, "16-hex exe not staged");
+        EXPECT(usn_clean_is_staged_name(L"usnshield.sys") == 0, "plain driver name not staged");
+    }
+
+    // --- synthetic Amcache hive: recursive scan + key deletion + zero free cells ---
+    {
+        size_t total = hive_build_amcache();
+        usn_hive h;
+        EXPECT(usn_hive_open_mem(&h, g_hive, total, 0) == 1, "synthetic Amcache hive parses");
+        usn_hive_policy preset;
+        usn_hive_policy_build(&preset, NULL, NULL, 0);
+        usn_hive_scrub_result res;
+        EXPECT(usn_hive_scrub_amcache_mem(&h, &preset, 0, 1, 0, &res) == 1, "Amcache dry-run scan completes");
+        EXPECT(res.matched == 2 && res.removed == 2 && res.kept == 2 && res.dry_run == 1,
+               "Amcache dry-run matches two entries and keeps two");
+        int left = -1;
+        EXPECT(usn_hive_count_amcache_matching(&h, &preset, &left) == 1 && left == 2,
+               "Amcache count reports two matches before scrub");
+        usn_hive_scrub_result done;
+        EXPECT(usn_hive_scrub_amcache_mem(&h, &preset, 0, 0, 0, &done) == 1, "Amcache apply scrub completes");
+        EXPECT(done.matched == 2 && done.removed == 2 && done.kept == 2 && done.free_zeroed > 0,
+               "Amcache apply removes two entries and zeroes free cells");
+        const usn_u8* pd = (const usn_u8*)"Phantom.exe";
+        EXPECT(hive_has_bytes(g_hive, total, pd, 11) == 0, "removed Phantom name gone from raw hive bytes");
+        const usn_u8* ml = (const usn_u8*)"MoonV2Loader.exe";
+        EXPECT(hive_has_bytes(g_hive, total, ml, 15) == 0, "removed nested MoonV2Loader name gone from raw hive bytes");
+        usn_hive vh;
+        EXPECT(usn_hive_open_mem(&vh, g_hive, total, 0) == 1, "scrubbed Amcache hive still parses");
+        EXPECT(usn_hive_count_amcache_matching(&vh, &preset, &left) == 1 && left == 0,
+               "zero Amcache matches remain after scrub");
+        int kept = 0;
+        usn_hive_scrub_result again;
+        EXPECT(usn_hive_scrub_amcache_mem(&vh, &preset, 0, 1, 0, &again) == 1 && again.matched == 0 && again.kept == 2 &&
+               (kept = again.kept) == 2, "second pass finds nothing and keeps the two benign entries");
+    }
+
+    printf("ok   non-BAM artifact cleaners (matching, scans, registry, synthetic Amcache hive)\n");
+}
+
 int main(void) {
     printf("usn_filter_core host tests\n");
     test_hash();
@@ -573,6 +1181,8 @@ int main(void) {
     test_inplace_mixed();
     test_inplace_edges();
     test_mft_record_scan();
+    test_hive_scrub();
+    test_artifact_clean();
     printf("checks: %d  failed: %d\n", g_checks, g_failed);
     return g_failed == 0 ? 0 : 1;
 }

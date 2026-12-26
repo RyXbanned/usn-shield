@@ -66,6 +66,12 @@ static usn_u16 usn_driver_fold_unit(usn_u16 c) {
 #if USN_SUBSTR_SLOTS == 0u || USN_SUBSTR_MAX == 0u || USN_SUBSTR_MAX > 128u
 #error "USN_SUBSTR_SLOTS/USN_SUBSTR_MAX out of range"
 #endif
+#if USN_PATH_SLOTS == 0u || USN_PATH_MAX < 16u || USN_PATH_MAX > 512u
+#error "USN_PATH_SLOTS/USN_PATH_MAX out of range"
+#endif
+#if USN_AUTO_PATH_SLOTS == 0u || USN_PID_SLOTS < 64u || (USN_PID_SLOTS & (USN_PID_SLOTS - 1u)) != 0
+#error "USN_AUTO_PATH_SLOTS/USN_PID_SLOTS out of range"
+#endif
 
 // Compiler-lowered aggregate zero/copy helpers. optnone keeps LLVM from folding the loops back
 // into self-calls to memset/memcpy; this lets the driver link without the kernel CRT library.
@@ -122,6 +128,15 @@ typedef struct _USN_STATE {
     WCHAR Substrs[USN_SUBSTR_SLOTS][USN_SUBSTR_MAX + 1u]; // upcased UTF-16 needles
     ULONG SubstrLen[USN_SUBSTR_SLOTS];
     volatile LONG SubstrUsed;
+    WCHAR PathRules[USN_PATH_SLOTS][USN_PATH_MAX + 1u]; // upcased device-path prefixes, trailing '\'
+    ULONG PathLen[USN_PATH_SLOTS];
+    volatile LONG PathUsed;
+    WCHAR AutoPaths[USN_AUTO_PATH_SLOTS][USN_PATH_MAX + 1u]; // exact upcased image paths from lineage
+    ULONG AutoPathLen[USN_AUTO_PATH_SLOTS];
+    volatile LONG AutoPathUsed;
+    volatile LONG TaintedPids[USN_PID_SLOTS]; // 0 = empty, else protected process id
+    volatile LONG TaintCursor;
+    volatile LONG64 AutoPathsRegistered;
     volatile LONG PolicyFlags;
     volatile LONG PnpEvents;
     volatile LONG FilterEnabled;
@@ -143,6 +158,10 @@ typedef struct _USN_STATE {
     volatile LONG64 UnprivReadsFiltered;
     volatile LONG64 FileUsnReadsFiltered;
     volatile LONG64 MftRecordsBlocked;
+    volatile LONG64 BamWritesBlocked;
+    WCHAR ReapPaths[USN_REAP_SLOTS][USN_PATH_MAX + 1u]; // pending post-exit deletes (absolute NT paths)
+    ULONG ReapLens[USN_REAP_SLOTS];
+    ULONG ReapGen[USN_REAP_SLOTS];                     // bumped on insert; guards the clear race
     PDEVICE_OBJECT CtlDevice;
 } USN_STATE;
 
@@ -191,6 +210,12 @@ typedef struct _USN_SYSTEM_HANDLE_INFO {
 
 NTSTATUS NTAPI ZwQuerySystemInformation(ULONG SystemInformationClass, PVOID SystemInformation,
                                         ULONG SystemInformationLength, PULONG ReturnLength);
+#ifndef PROCESS_QUERY_LIMITED_INFORMATION
+#define PROCESS_QUERY_LIMITED_INFORMATION 0x1000
+#endif
+NTSTATUS NTAPI ZwQueryInformationProcess(HANDLE ProcessHandle, ULONG ProcessInformationClass,
+                                         PVOID ProcessInformation, ULONG ProcessInformationLength,
+                                         PULONG ReturnLength);
 
 static USN_STATE g_state;
 static KMUTEX g_volume_mutex;
@@ -202,6 +227,10 @@ static PDRIVER_OBJECT g_driver_object;
 static PDEVICE_OBJECT g_filter_devices[USN_MAX_FILTER_DEVICES];
 static ULONG g_filter_count;
 static volatile LONG g_unloading;
+#if USN_BAM_GUARD
+static LARGE_INTEGER g_bam_cookie;
+static volatile LONG g_bam_registered;
+#endif
 
 static VOID UsnDriverUnload(PDRIVER_OBJECT DriverObject);
 static int usn_sweep_raw_handles(void);
@@ -425,6 +454,495 @@ static int usn_frn_is_hidden_direct(u64 frn) {
     return hit;
 }
 
+#if USN_BAM_GUARD
+// Case-insensitive folded search for an invariant-upcase ASCII needle inside a counted WCHAR string.
+static int usn_wide_contains_upper_ci(const WCHAR* s, ULONG chars, const WCHAR* upper_needle) {
+    ULONG nlen = 0;
+    while (upper_needle[nlen] != L'\0') ++nlen;
+    if (nlen == 0 || chars < nlen) return 0;
+    for (ULONG i = 0; i + nlen <= chars; ++i) {
+        ULONG j = 0;
+        while (j < nlen && (WCHAR)usn_fold_unit((usn_u16)s[i + j]) == upper_needle[j]) ++j;
+        if (j == nlen) return 1;
+    }
+    return 0;
+}
+
+// Canonical key path marker for BAM per-user settings (case-insensitive, upcased).
+static const WCHAR g_bam_key_marker[] = L"\\SERVICES\\BAM\\STATE\\USERSETTINGS\\";
+
+// Path-prefix rule table (guarded by g_state.Lock). Prefixes are device paths folded to invariant
+// upcase and always end in '\', so a rule matches every BAM value name under that directory.
+static int path_rule_insert(USN_STATE* st, const usn_u16* text, ULONG chars) {
+    if (chars == 0 || chars > USN_PATH_MAX) return 0;
+    WCHAR folded[USN_PATH_MAX + 1u];
+    for (ULONG i = 0; i < chars; ++i) {
+        WCHAR c = (WCHAR)usn_fold_unit((usn_u16)text[i]);
+        if (c == L'/') c = L'\\';
+        folded[i] = c;
+    }
+    if (folded[chars - 1u] != L'\\') {
+        if (chars >= USN_PATH_MAX) return 0;
+        folded[chars++] = L'\\';
+    }
+    if (chars < 4u || folded[0] != L'\\') return 0;
+    LONG used = st->PathUsed;
+    for (LONG i = 0; i < used; ++i) {
+        if (st->PathLen[i] != chars) continue;
+        ULONG j = 0;
+        while (j < chars && st->PathRules[i][j] == folded[j]) ++j;
+        if (j == chars) return 0; // already present
+    }
+    if (used >= (LONG)USN_PATH_SLOTS) {
+        st->TableRejected++;
+        return 0;
+    }
+    for (ULONG i = 0; i < chars; ++i) st->PathRules[used][i] = folded[i];
+    st->PathRules[used][chars] = L'\0';
+    st->PathLen[used] = chars;
+    st->PathUsed = used + 1;
+    return 1;
+}
+
+static int path_rule_match(const USN_STATE* st, const WCHAR* name, ULONG chars) {
+    LONG used = st->PathUsed;
+    for (LONG i = 0; i < used; ++i) {
+        if (usn_prefix_match_folded((const usn_u16*)name, (usn_u32)chars,
+                                    (const usn_u16*)st->PathRules[i], (usn_u32)st->PathLen[i])) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+// Exact folded image-path table filled by the lineage guard (guarded by g_state.Lock).
+static int auto_path_insert(USN_STATE* st, const WCHAR* folded, ULONG chars) {
+    if (chars == 0 || chars > USN_PATH_MAX) return 0;
+    for (LONG i = 0; i < st->AutoPathUsed; ++i) {
+        if (st->AutoPathLen[i] != chars) continue;
+        ULONG j = 0;
+        while (j < chars && st->AutoPaths[i][j] == folded[j]) ++j;
+        if (j == chars) return 0; // already present
+    }
+    LONG used = st->AutoPathUsed;
+    if (used >= (LONG)USN_AUTO_PATH_SLOTS) {
+        st->TableRejected++;
+        return 0;
+    }
+    for (ULONG i = 0; i < chars; ++i) st->AutoPaths[used][i] = folded[i];
+    st->AutoPaths[used][chars] = L'\0';
+    st->AutoPathLen[used] = chars;
+    st->AutoPathUsed = used + 1;
+    st->AutoPathsRegistered++;
+    return 1;
+}
+
+static int auto_path_match(const USN_STATE* st, const WCHAR* name, ULONG chars) {
+    for (LONG i = 0; i < st->AutoPathUsed; ++i) {
+        if (st->AutoPathLen[i] != chars) continue;
+        ULONG j = 0;
+        while (j < chars && usn_fold_unit((usn_u16)name[j]) == st->AutoPaths[i][j]) ++j;
+        if (j == chars) return 1;
+    }
+    return 0;
+}
+
+static int tainted_pid_contains(const USN_STATE* st, HANDLE pid) {
+    LONG v = (LONG)(ULONG_PTR)pid;
+    if (v <= 0) return 0;
+    for (ULONG i = 0; i < USN_PID_SLOTS; ++i) {
+        if (st->TaintedPids[i] == v) return 1;
+    }
+    return 0;
+}
+
+// The table is a set: the process-exit notify erases dead PIDs, so slots are reused by living
+// protected processes. The cursor ring is only the fallback when the table is momentarily full.
+static void tainted_pid_insert(USN_STATE* st, HANDLE pid) {
+    LONG v = (LONG)(ULONG_PTR)pid;
+    if (v <= 0 || tainted_pid_contains(st, pid)) return;
+    LONG start = st->TaintCursor;
+    if (start < 0 || start >= (LONG)USN_PID_SLOTS) start = 0;
+    for (ULONG probe = 0; probe < USN_PID_SLOTS; ++probe) {
+        LONG idx = (start + (LONG)probe) % (LONG)USN_PID_SLOTS;
+        if (st->TaintedPids[idx] == 0) {
+            st->TaintedPids[idx] = v;
+            st->TaintCursor = (idx + 1) % (LONG)USN_PID_SLOTS;
+            return;
+        }
+    }
+    st->TaintedPids[start] = v;
+    st->TaintCursor = (start + 1) % (LONG)USN_PID_SLOTS;
+}
+
+static void tainted_pid_erase(USN_STATE* st, HANDLE pid) {
+    LONG v = (LONG)(ULONG_PTR)pid;
+    if (v <= 0) return;
+    for (ULONG i = 0; i < USN_PID_SLOTS; ++i) {
+        if (st->TaintedPids[i] == v) {
+            st->TaintedPids[i] = 0;
+            return;
+        }
+    }
+}
+
+// Basename policy shared by the BAM value-name match and the lineage guard: folded FNV-1a name
+// hash against the name table, then substring rules. Caller holds g_state.Lock.
+static int bam_name_rules_locked(const USN_STATE* st, const usn_u16* base, usn_u16 byte_length, u64 hash) {
+    if (st->NameTableUsed != 0 && name_table_contains(st, hash)) return 1;
+    if (st->SubstrUsed != 0 && substr_match(st, base, byte_length)) return 1;
+    return 0;
+}
+
+// Value names are device paths (\Device\HarddiskVolumeN\...\name.exe); match the full path against
+// directory-prefix rules and lineage auto-paths, then the basename against the registered name-hash
+// and substring tables.
+static int usn_bam_value_matches(const UNICODE_STRING* value_name) {
+    if (value_name == NULL || value_name->Buffer == NULL || value_name->Length < 2) return 0;
+    ULONG chars = (ULONG)(value_name->Length / sizeof(WCHAR));
+    const WCHAR* base = value_name->Buffer;
+    for (ULONG i = 0; i < chars; ++i) {
+        if (value_name->Buffer[i] == L'\\') base = value_name->Buffer + i + 1;
+    }
+    ULONG base_chars = (ULONG)((value_name->Buffer + chars) - base);
+    if (base_chars == 0 || base_chars > 0x7FFFu) return 0;
+    usn_u16 byte_length = (usn_u16)(base_chars * 2u);
+    u64 hash = usn_hash_name((const usn_u16*)base, byte_length);
+    int hit = 0;
+    KIRQL irql;
+    KeAcquireSpinLock(&g_state.Lock, &irql);
+    if (g_state.PathUsed != 0 && path_rule_match(&g_state, value_name->Buffer, chars)) hit = 1;
+    else if (g_state.AutoPathUsed != 0 && auto_path_match(&g_state, value_name->Buffer, chars)) hit = 1;
+    else if (g_state.NameTableUsed != 0 || g_state.SubstrUsed != 0)
+        hit = bam_name_rules_locked(&g_state, (const usn_u16*)base, byte_length, hash);
+    KeReleaseSpinLock(&g_state.Lock, irql);
+    return hit;
+}
+
+#if USN_BAM_LINEAGE
+// Folded \SystemRoot target resolved once at DriverEntry (e.g. \DEVICE\HARDDISKVOLUME3\WINDOWS).
+static WCHAR g_sysroot_target[USN_PATH_MAX + 1u];
+static ULONG g_sysroot_len;
+// Folded targets of the 26 DOS drive-letter symbolic links (\??\A: .. \??\Z:), queried once at
+// DriverEntry so an image-notify path like \??\C:\Games\... folds to \DEVICE\HARDDISKVOLUME3\GAMES\...
+// without per-notification registry I/O. Empty length = drive not mounted.
+static WCHAR g_drive_targets[26][USN_PATH_MAX + 1u];
+static usn_u32 g_drive_lens[26];
+static volatile LONG g_lineage_registered;
+static volatile LONG g_proc_notify_registered;
+
+static void usn_init_drive_aliases(void) {
+    for (ULONG d = 0; d < 26u; ++d) {
+        WCHAR link_name[8] = { L'\\', L'?', L'?', L'\\', (WCHAR)(L'A' + d), L':', 0, 0 };
+        UNICODE_STRING link;
+        RtlInitUnicodeString(&link, link_name);
+        OBJECT_ATTRIBUTES oa;
+        InitializeObjectAttributes(&oa, &link, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
+        HANDLE h = NULL;
+        if (!NT_SUCCESS(ZwOpenSymbolicLinkObject(&h, SYMBOLIC_LINK_QUERY, &oa)) || h == NULL) continue;
+        WCHAR buf[USN_PATH_MAX + 1u];
+        UNICODE_STRING out;
+        out.Buffer = buf;
+        out.Length = 0;
+        out.MaximumLength = (USHORT)sizeof(buf);
+        ULONG ret = 0;
+        if (NT_SUCCESS(ZwQuerySymbolicLinkObject(h, &out, &ret)) && out.Length >= 2 &&
+            (out.Length & 1u) == 0) {
+            ULONG chars = out.Length / sizeof(WCHAR);
+            if (chars <= USN_PATH_MAX) {
+                while (chars > 0 && buf[chars - 1u] == L'\\') --chars;
+                for (ULONG i = 0; i < chars; ++i)
+                    g_drive_targets[d][i] = (WCHAR)usn_fold_unit((usn_u16)buf[i]);
+                g_drive_targets[d][chars] = L'\0';
+                g_drive_lens[d] = chars;
+            }
+        }
+        ZwClose(h);
+    }
+}
+
+static void usn_init_systemroot_target(void) {
+    UNICODE_STRING link;
+    RtlInitUnicodeString(&link, L"\\SystemRoot");
+    OBJECT_ATTRIBUTES oa;
+    InitializeObjectAttributes(&oa, &link, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
+    HANDLE h = NULL;
+    if (!NT_SUCCESS(ZwOpenSymbolicLinkObject(&h, SYMBOLIC_LINK_QUERY, &oa)) || h == NULL) return;
+    WCHAR buf[USN_PATH_MAX + 1u];
+    UNICODE_STRING out;
+    out.Buffer = buf;
+    out.Length = 0;
+    out.MaximumLength = (USHORT)sizeof(buf);
+    ULONG ret = 0;
+    if (NT_SUCCESS(ZwQuerySymbolicLinkObject(h, &out, &ret)) && out.Length >= 2) {
+        ULONG chars = out.Length / sizeof(WCHAR);
+        if (chars > USN_PATH_MAX) chars = USN_PATH_MAX;
+        while (chars > 0 && buf[chars - 1] == L'\\') --chars;
+        for (ULONG i = 0; i < chars; ++i) g_sysroot_target[i] = (WCHAR)usn_fold_unit((usn_u16)buf[i]);
+        g_sysroot_target[chars] = L'\0';
+        g_sysroot_len = chars;
+    }
+    ZwClose(h);
+}
+
+// Normalize an image-notify path (\??\C:\..., \SystemRoot\..., \Device\...) to a folded
+// \DEVICE\HARDDISKVOLUME<N>\... path. Returns the character count, or 0 if not representable.
+static ULONG usn_normalize_image_path(const UNICODE_STRING* in, WCHAR* out) {
+    if (in == NULL || in->Buffer == NULL || in->Length < 8) return 0;
+    ULONG chars = (ULONG)(in->Length / sizeof(WCHAR));
+    const WCHAR* p = in->Buffer;
+    if (chars >= 4 && p[0] == L'\\' && p[1] == L'?' && p[2] == L'?' && p[3] == L'\\') {
+        p += 4;
+        chars -= 4;
+    }
+    // DOS drive path (C:\... or \??\C:\...): resolve through the DriverEntry alias cache.
+    if (chars >= 3u && ((p[0] >= L'A' && p[0] <= L'Z') || (p[0] >= L'a' && p[0] <= L'z')) &&
+        p[1] == L':' && (p[2] == L'\\' || p[2] == L'/')) {
+        const usn_u16* target_ptrs[26];
+        for (ULONG d = 0; d < 26u; ++d)
+            target_ptrs[d] = g_drive_lens[d] != 0 ? (const usn_u16*)g_drive_targets[d] : NULL;
+        usn_u32 out_chars = 0;
+        if (usn_drive_alias_resolve((const usn_u16*)p, (usn_u32)chars, target_ptrs, g_drive_lens,
+                                    (usn_u16*)out, (usn_u32)USN_PATH_MAX + 1u, &out_chars))
+            return (ULONG)out_chars;
+        return 0;
+    }
+    static const usn_u16 k_sysroot[] = { '\\','S','Y','S','T','E','M','R','O','O','T','\\' };
+    static const usn_u16 k_device[] = { '\\','D','E','V','I','C','E','\\' };
+    if (usn_prefix_match_folded((const usn_u16*)p, (usn_u32)chars, k_sysroot, 12u)) {
+        if (g_sysroot_len == 0) return 0;
+        const WCHAR* rest = p + 12;
+        ULONG rest_chars = chars - 12u;
+        if (rest_chars == 0 || g_sysroot_len + 1u + rest_chars > USN_PATH_MAX) return 0;
+        for (ULONG i = 0; i < g_sysroot_len; ++i) out[i] = g_sysroot_target[i];
+        out[g_sysroot_len] = L'\\';
+        for (ULONG i = 0; i < rest_chars; ++i)
+            out[g_sysroot_len + 1u + i] = (WCHAR)usn_fold_unit((usn_u16)rest[i]);
+        return g_sysroot_len + 1u + rest_chars;
+    }
+    if (usn_prefix_match_folded((const usn_u16*)p, (usn_u32)chars, k_device, 7u)) {
+        if (chars > USN_PATH_MAX) return 0;
+        for (ULONG i = 0; i < chars; ++i) out[i] = (WCHAR)usn_fold_unit((usn_u16)p[i]);
+        return chars;
+    }
+    return 0;
+}
+
+static void usn_query_parent_pid(HANDLE pid, HANDLE* ppid_out) {
+    *ppid_out = NULL;
+    HANDLE h = NULL;
+    OBJECT_ATTRIBUTES oa;
+    InitializeObjectAttributes(&oa, NULL, OBJ_KERNEL_HANDLE, NULL, NULL);
+    CLIENT_ID cid;
+    cid.UniqueProcess = pid;
+    cid.UniqueThread = NULL;
+    if (!NT_SUCCESS(ZwOpenProcess(&h, PROCESS_QUERY_LIMITED_INFORMATION, &oa, &cid)) || h == NULL) return;
+    PROCESS_BASIC_INFORMATION pbi;
+    ULONG ret = 0;
+    if (NT_SUCCESS(ZwQueryInformationProcess(h, ProcessBasicInformation, &pbi, sizeof(pbi), &ret))) {
+        *ppid_out = (HANDLE)pbi.InheritedFromUniqueProcessId;
+    }
+    ZwClose(h);
+}
+
+// Reads the mapped image's PE header to decide whether it is an executable image (not a DLL).
+// Extension-independent, so renamed copies (.tmp, .scr, no extension) still taint their process.
+// Runs at PASSIVE_LEVEL; a malformed or concurrently unmapped header fails closed via SEH.
+static int usn_pe_is_exe_safe(PVOID image_base) {
+    int is_exe = 0;
+    if (image_base == NULL) return 0;
+    __try {
+        const usn_u8* p = (const usn_u8*)image_base;
+        if (p[0] == 'M' && p[1] == 'Z') {
+            usn_u32 lfanew = usn_rd32(p + 0x3Cu);
+            if (lfanew >= 0x40u && lfanew < 0x1000u) {
+                const usn_u8* nt = p + lfanew;
+                if (nt[0] == 'P' && nt[1] == 'E' && nt[2] == 0 && nt[3] == 0) {
+                    // IMAGE_NT_HEADERS.FileHeader.Characteristics at e_lfanew + 4 + 18.
+                    usn_u16 chars = usn_rd16(nt + 22u);
+                    if ((chars & 0x0002u) != 0u && (chars & 0x2000u) == 0u) is_exe = 1;
+                }
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        is_exe = 0;
+    }
+    return is_exe;
+}
+
+// Legacy process notify: on exit (Create == FALSE), erase the PID from the taint set so dead PIDs
+// do not occupy slots or match a later process that reuses the same PID.
+static VOID UsnProcessNotify(HANDLE ParentId, HANDLE ProcessId, BOOLEAN Create) {
+    UNREFERENCED_PARAMETER(ParentId);
+    if (Create || ProcessId == NULL) return;
+    KIRQL irql;
+    KeAcquireSpinLock(&g_state.Lock, &irql);
+    tainted_pid_erase(&g_state, ProcessId);
+    KeReleaseSpinLock(&g_state.Lock, irql);
+}
+
+// Load-image notify: fires at PASSIVE_LEVEL in the context of the image load. For every user-mode
+// executable image (PE header check on ImageBase, not the file extension) whose path matches the
+// policy or whose parent is already protected, taint the PID and add its exact device path to the
+// BAM veto table. BAM writes its UserSettings value at process exit, after this callback, so copies
+// and child processes launched from any directory are vetoed. Runs regardless of FilterEnabled.
+static VOID UsnLoadImageNotify(PUNICODE_STRING FullImageName, HANDLE ProcessId, PIMAGE_INFO ImageInfo) {
+    if (FullImageName == NULL || FullImageName->Buffer == NULL) return;
+    if (ImageInfo != NULL && ImageInfo->SystemModeImage) return;
+    if (ProcessId == NULL || (ULONG_PTR)ProcessId == 4u) return;
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL) return;
+    ULONG in_chars = (ULONG)(FullImageName->Length / sizeof(WCHAR));
+    if (in_chars < 5u) return;
+    if (!usn_pe_is_exe_safe(ImageInfo != NULL ? ImageInfo->ImageBase : NULL)) return;
+    if (tainted_pid_contains(&g_state, ProcessId)) return; // already protected: nothing to add
+
+    WCHAR folded[USN_PATH_MAX + 1u];
+    ULONG n = usn_normalize_image_path(FullImageName, folded);
+    if (n < 6u) return;
+    ULONG base_off = 0;
+    for (ULONG i = 0; i < n; ++i) {
+        if (folded[i] == L'\\') base_off = i + 1;
+    }
+    if (base_off == 0 || base_off >= n) return;
+    usn_u16 base_len = (usn_u16)((n - base_off) * 2u);
+    u64 hash = usn_hash_name((const usn_u16*)(folded + base_off), base_len);
+
+    HANDLE ppid = NULL;
+    usn_query_parent_pid(ProcessId, &ppid);
+
+    KIRQL irql;
+    KeAcquireSpinLock(&g_state.Lock, &irql);
+    if (!tainted_pid_contains(&g_state, ProcessId)) {
+        int protect = 0;
+        if (g_state.PathUsed != 0 && path_rule_match(&g_state, folded, n)) protect = 1;
+        else if (g_state.AutoPathUsed != 0 && auto_path_match(&g_state, folded, n)) protect = 1;
+        else if ((g_state.NameTableUsed != 0 || g_state.SubstrUsed != 0) &&
+                 bam_name_rules_locked(&g_state, (const usn_u16*)(folded + base_off), base_len, hash))
+            protect = 1;
+        else if (ppid != NULL && tainted_pid_contains(&g_state, ppid)) protect = 1;
+        if (protect) {
+            tainted_pid_insert(&g_state, ProcessId);
+            auto_path_insert(&g_state, folded, n);
+        }
+    }
+    KeReleaseSpinLock(&g_state.Lock, irql);
+}
+#endif
+
+// Registry callback: veto BAM UserSettings value writes for protected basenames. The write never
+// lands in the hive, so there is no BAM value to list and no deleted cell to recover later.
+static NTSTATUS usn_registry_callback(PVOID CallbackContext, PVOID Argument1, PVOID Argument2) {
+    UNREFERENCED_PARAMETER(CallbackContext);
+    if ((ULONG_PTR)Argument1 != (ULONG_PTR)RegNtPreSetValueKey) return STATUS_SUCCESS;
+    // No FilterEnabled gate: the BAM registry guard stays active even while USN scrubbing is toggled.
+    PREG_SET_VALUE_KEY_INFORMATION info = (PREG_SET_VALUE_KEY_INFORMATION)Argument2;
+    if (info == NULL || info->Object == NULL || info->ValueName == NULL) return STATUS_SUCCESS;
+    PCUNICODE_STRING key_name = NULL;
+    NTSTATUS st = CmCallbackGetKeyObjectIDEx(&g_bam_cookie, info->Object, NULL, &key_name, 0);
+    if (!NT_SUCCESS(st) || key_name == NULL || key_name->Buffer == NULL) {
+        if (key_name != NULL) CmCallbackReleaseKeyObjectIDEx(key_name);
+        return STATUS_SUCCESS;
+    }
+    int is_bam = usn_wide_contains_upper_ci(key_name->Buffer,
+        (ULONG)(key_name->Length / sizeof(WCHAR)), g_bam_key_marker);
+    CmCallbackReleaseKeyObjectIDEx(key_name);
+    if (!is_bam) return STATUS_SUCCESS;
+    if (!usn_bam_value_matches(info->ValueName)) return STATUS_SUCCESS;
+    InterlockedIncrement64(&g_state.BamWritesBlocked);
+    return STATUS_ACCESS_DENIED;
+}
+
+// Reads the live BAM store (\Registry\Machine\System\CurrentControlSet\Services\bam\State\
+// UserSettings\<SID>\<device path>) and reports every value whose name matches the current policy
+// (path prefixes, lineage auto-paths, name hashes, substring rules). Read-only: nothing is
+// modified or deleted. Fills usn_residue_report into the buffered output buffer.
+static NTSTATUS usn_scan_bam_report(PVOID buffer, ULONG out_len, ULONG_PTR* info) {
+    if (buffer == NULL || out_len < sizeof(usn_residue_report)) return STATUS_BUFFER_TOO_SMALL;
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL) return STATUS_INVALID_LEVEL;
+    usn_residue_report rep;
+    memset(&rep, 0, sizeof(rep));
+    static const WCHAR k_bam_root[] =
+        L"\\Registry\\Machine\\System\\CurrentControlSet\\Services\\bam\\State\\UserSettings";
+    UNICODE_STRING root_name;
+    RtlInitUnicodeString(&root_name, k_bam_root);
+    OBJECT_ATTRIBUTES oa;
+    InitializeObjectAttributes(&oa, &root_name, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
+    HANDLE root = NULL;
+    NTSTATUS st = ZwOpenKey(&root, KEY_READ, &oa);
+    if (!NT_SUCCESS(st) || root == NULL) {
+        if (root != NULL) ZwClose(root);
+        usn_u8* zeros = (usn_u8*)buffer;
+        for (ULONG i = 0; i < (ULONG)sizeof(usn_residue_report); ++i) zeros[i] = 0;
+        *info = (ULONG_PTR)sizeof(usn_residue_report);
+        return STATUS_SUCCESS; // no BAM store yet: zero residue
+    }
+
+    const ULONG scratch_size = 0x10000u;
+    UCHAR* scratch = (UCHAR*)ExAllocatePool2(POOL_FLAG_PAGED, scratch_size, (ULONG)USN_POOL_TAG);
+    if (scratch == NULL) {
+        ZwClose(root);
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    for (ULONG sid_index = 0;; ++sid_index) {
+        ULONG got = 0;
+        st = ZwEnumerateKey(root, sid_index, KeyBasicInformation, scratch, scratch_size, &got);
+        if (st == STATUS_NO_MORE_ENTRIES) break;
+        if (!NT_SUCCESS(st)) {
+            if (st == STATUS_BUFFER_OVERFLOW || st == STATUS_BUFFER_TOO_SMALL) continue;
+            break;
+        }
+        KEY_BASIC_INFORMATION* kb = (KEY_BASIC_INFORMATION*)scratch;
+        if (kb->NameLength == 0 || (kb->NameLength & 1u) != 0 || kb->NameLength > 0xFFFEu) continue;
+        UNICODE_STRING sid_name;
+        sid_name.Buffer = kb->Name;
+        sid_name.Length = (USHORT)kb->NameLength;
+        sid_name.MaximumLength = (USHORT)kb->NameLength;
+        OBJECT_ATTRIBUTES soa;
+        InitializeObjectAttributes(&soa, &sid_name, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, root, NULL);
+        HANDLE sid_key = NULL;
+        st = ZwOpenKey(&sid_key, KEY_READ, &soa);
+        if (!NT_SUCCESS(st) || sid_key == NULL) continue;
+        for (ULONG v_index = 0;; ++v_index) {
+            ULONG vgot = 0;
+            st = ZwEnumerateValueKey(sid_key, v_index, KeyValueBasicInformation, scratch,
+                                     scratch_size, &vgot);
+            if (st == STATUS_NO_MORE_ENTRIES) break;
+            if (!NT_SUCCESS(st)) {
+                if (st == STATUS_BUFFER_OVERFLOW || st == STATUS_BUFFER_TOO_SMALL) continue;
+                break;
+            }
+            KEY_VALUE_BASIC_INFORMATION* vb = (KEY_VALUE_BASIC_INFORMATION*)scratch;
+            rep.total_values++;
+            if (vb->NameLength == 0 || (vb->NameLength & 1u) != 0 || vb->NameLength > 0xFFFEu) continue;
+            UNICODE_STRING vname;
+            vname.Buffer = vb->Name;
+            vname.Length = (USHORT)vb->NameLength;
+            vname.MaximumLength = (USHORT)vb->NameLength;
+            if (usn_bam_value_matches(&vname)) {
+                rep.matched_values++;
+                if (rep.returned < USN_RESIDUE_MAX) {
+                    ULONG chars = vname.Length / sizeof(WCHAR);
+                    if (chars > USN_RESIDUE_PATH_MAX) chars = USN_RESIDUE_PATH_MAX;
+                    for (ULONG i = 0; i < chars; ++i)
+                        rep.paths[rep.returned][i] = (usn_u16)vname.Buffer[i];
+                    rep.paths[rep.returned][chars] = 0;
+                    rep.returned++;
+                }
+            }
+        }
+        ZwClose(sid_key);
+    }
+    ExFreePoolWithTag(scratch, (ULONG)USN_POOL_TAG);
+    ZwClose(root);
+
+    const usn_u8* src = (const usn_u8*)&rep;
+    usn_u8* dst = (usn_u8*)buffer;
+    for (ULONG i = 0; i < (ULONG)sizeof(usn_residue_report); ++i) dst[i] = src[i];
+    *info = (ULONG_PTR)sizeof(usn_residue_report);
+    return STATUS_SUCCESS;
+}
+#endif
+
 static void usn_fill_stats(usn_stats* out) {
     KIRQL irql;
     KeAcquireSpinLock(&g_state.Lock, &irql);
@@ -450,6 +968,7 @@ static void usn_fill_stats(usn_stats* out) {
     out->unpriv_reads_filtered = (usn_u64)InterlockedCompareExchange64(&g_state.UnprivReadsFiltered, 0, 0);
     out->file_usn_reads_filtered = (usn_u64)InterlockedCompareExchange64(&g_state.FileUsnReadsFiltered, 0, 0);
     out->mft_records_blocked = (usn_u64)InterlockedCompareExchange64(&g_state.MftRecordsBlocked, 0, 0);
+    out->bam_writes_blocked = (usn_u64)InterlockedCompareExchange64(&g_state.BamWritesBlocked, 0, 0);
     out->frn_table_used = (usn_u32)g_state.FrnTableUsed;
     out->name_table_used = (usn_u32)g_state.NameTableUsed;
     out->filter_enabled = (usn_u32)g_state.FilterEnabled;
@@ -461,7 +980,22 @@ static void usn_fill_stats(usn_stats* out) {
     out->substr_used = (usn_u32)g_state.SubstrUsed;
     out->policy_flags = (usn_u32)g_state.PolicyFlags;
     out->cover_templates = (usn_u32)InterlockedCompareExchange(&g_cover_template_count, 0, 0);
-    out->reserved = 0;
+    out->path_rules_used = (usn_u32)g_state.PathUsed;
+#if USN_BAM_LINEAGE
+    out->bam_auto_paths_registered = g_state.AutoPathsRegistered;
+    out->auto_paths_used = (usn_u32)g_state.AutoPathUsed;
+    {
+        usn_u32 tainted = 0;
+        for (ULONG i = 0; i < USN_PID_SLOTS; ++i) {
+            if (g_state.TaintedPids[i] != 0) tainted++;
+        }
+        out->lineaged_pids = tainted;
+    }
+#else
+    out->bam_auto_paths_registered = 0;
+    out->auto_paths_used = 0;
+    out->lineaged_pids = 0;
+#endif
     KeReleaseSpinLock(&g_state.Lock, irql);
 }
 
@@ -765,6 +1299,48 @@ static NTSTATUS UsnPnpNotify(PVOID NotificationStructure, PVOID Context) {
 }
 #endif
 
+// Retries pending post-exit deletes (USN_IOCTL_QUEUE_DELETE) at PASSIVE_LEVEL. Each slot holds an
+// absolute NT path (\??\C:\... or \Device\...); ZwDeleteFile succeeds once the owning process has
+// exited and closed the image section, then the slot is dropped. Entries that remain locked stay
+// queued for the next pass. Runs from the rescan worker, refresh, and immediately after enqueue.
+static void usn_reap_pending(void) {
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL) return;
+    for (ULONG slot = 0; slot < USN_REAP_SLOTS; ++slot) {
+        WCHAR path[USN_PATH_MAX + 1u];
+        ULONG len = 0;
+        ULONG gen = 0;
+        KIRQL irql;
+        KeAcquireSpinLock(&g_state.Lock, &irql);
+        len = g_state.ReapLens[slot];
+        gen = g_state.ReapGen[slot];
+        if (len != 0 && len <= USN_PATH_MAX) {
+            for (ULONG i = 0; i < len; ++i) path[i] = g_state.ReapPaths[slot][i];
+            path[len] = L'\0';
+        } else if (len != 0) {
+            g_state.ReapLens[slot] = 0;
+            g_state.ReapPaths[slot][0] = L'\0';
+            len = 0;
+        }
+        KeReleaseSpinLock(&g_state.Lock, irql);
+        if (len == 0) continue;
+        UNICODE_STRING name;
+        name.Buffer = path;
+        name.Length = (USHORT)(len * sizeof(WCHAR));
+        name.MaximumLength = (USHORT)((len + 1u) * sizeof(WCHAR));
+        OBJECT_ATTRIBUTES oa;
+        InitializeObjectAttributes(&oa, &name, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
+        NTSTATUS st = ZwDeleteFile(&oa);
+        if (NT_SUCCESS(st) || st == STATUS_OBJECT_NAME_NOT_FOUND || st == STATUS_OBJECT_PATH_NOT_FOUND) {
+            KeAcquireSpinLock(&g_state.Lock, &irql);
+            if (g_state.ReapLens[slot] == len && g_state.ReapGen[slot] == gen) {
+                g_state.ReapLens[slot] = 0;
+                g_state.ReapPaths[slot][0] = L'\0';
+            }
+            KeReleaseSpinLock(&g_state.Lock, irql);
+        }
+    }
+}
+
 #if USN_AUTO_RESCAN_MS > 0
 static VOID UsnRescanWork(PDEVICE_OBJECT DeviceObject, PVOID Context) {
     UNREFERENCED_PARAMETER(DeviceObject);
@@ -772,6 +1348,7 @@ static VOID UsnRescanWork(PDEVICE_OBJECT DeviceObject, PVOID Context) {
     if (g_unloading == 0) {
         usn_rescan_volumes(g_driver_object);
         if (InterlockedExchange(&g_sweep_pending, 0) != 0) usn_sweep_raw_handles();
+        usn_reap_pending();
         if (g_unloading == 0) {
             LARGE_INTEGER due;
             due.QuadPart = -((LONGLONG)USN_AUTO_RESCAN_MS * 10000LL);
@@ -1432,14 +2009,64 @@ typedef struct _USN_LDR_LINKS {
     LIST_ENTRY InInitializationOrderLinks;
 } USN_LDR_LINKS;
 
+#if USN_SCRUB_LDR_NAMES
+static int usn_ldr_buffer_plausible(const PVOID buf, USHORT byte_len);
+#endif
+
 static void usn_hide_driver_module(PDRIVER_OBJECT drv) {
     if (drv == NULL || drv->DriverSection == NULL) return;
     USN_LDR_LINKS* links = (USN_LDR_LINKS*)drv->DriverSection;
     usn_unlink_list_entry(&links->InLoadOrderLinks);
     usn_unlink_list_entry(&links->InMemoryOrderLinks);
     usn_unlink_list_entry(&links->InInitializationOrderLinks);
+#if USN_SCRUB_LDR_NAMES
+    // The orphaned LDR_DATA_TABLE_ENTRY stays in pool. Zero the contents of FullDllName and
+    // BaseDllName (x64 layout: FullDllName at +0x48, BaseDllName at +0x58 since Windows 10 2004)
+    // only after both UNICODE_STRINGs pass validation: buffers plausible kernel nonpaged memory,
+    // even lengths, both names end in ".sys", FullDllName contains a backslash and BaseDllName is
+    // exactly the case-insensitive tail after the last backslash. Any mismatch skips the scrub so
+    // a shifted layout never writes through an unrelated pointer.
+    PUNICODE_STRING full = (PUNICODE_STRING)((PUCHAR)links + 0x48);
+    PUNICODE_STRING base = (PUNICODE_STRING)((PUCHAR)links + 0x58);
+    int scrub_ok = 0;
+    __try {
+        USHORT flen = full->Length;
+        USHORT blen = base->Length;
+        PVOID fbuf = full->Buffer;
+        PVOID bbuf = base->Buffer;
+        if (usn_ldr_buffer_plausible(fbuf, flen) && usn_ldr_buffer_plausible(bbuf, blen) &&
+            usn_ldr_names_valid((const usn_u16*)fbuf, flen, (const usn_u16*)bbuf, blen)) {
+            scrub_ok = 1;
+            for (USHORT i = 0; i < flen / sizeof(WCHAR); ++i) ((WCHAR*)fbuf)[i] = L'\0';
+            for (USHORT i = 0; i < blen / sizeof(WCHAR); ++i) ((WCHAR*)bbuf)[i] = L'\0';
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        scrub_ok = 0;
+    }
+    UNREFERENCED_PARAMETER(scrub_ok);
+#endif
     drv->DriverSection = NULL;
 }
+
+#if USN_SCRUB_LDR_NAMES
+// Plausible kernel string buffer: kernel-range address, even in-range length, and every page it
+// spans is mapped and nonpaged (LDR name strings come from nonpaged pool; probing under SEH in
+// the caller catches anything that still races with a free).
+static int usn_ldr_buffer_plausible(const PVOID buf, USHORT byte_len) {
+    if (buf == NULL || byte_len < 10u || byte_len > 0x400u || (byte_len & 1u) != 0) return 0;
+    ULONG_PTR start = (ULONG_PTR)buf;
+    ULONG_PTR end = start + (ULONG_PTR)byte_len;
+    if (end < start) return 0;
+    if (start < 0xFFFF800000000000ULL) return 0; // user-mode or non-canonical
+    ULONG_PTR last_page = (end - 1u) & ~(ULONG_PTR)0xFFF;
+    for (ULONG_PTR page = start & ~(ULONG_PTR)0xFFF;; page += 0x1000u) {
+        if (!MmIsAddressValid((PVOID)page)) return 0;
+        if (!MmIsNonPagedSystemAddressValid((PVOID)page)) return 0;
+        if (page >= last_page) break;
+    }
+    return 1;
+}
+#endif
 #endif
 
 // Removes the control device name from the \Device directory while keeping the device object and
@@ -1460,6 +2087,12 @@ static void usn_hide_control_device(void) {
 #if USN_HIDE_DRIVER_OBJECT
 static void usn_hide_driver_object(PDRIVER_OBJECT drv) {
     if (drv == NULL) return;
+    // Scrub the DriverName text (\Driver\<service>) before the name leaves the namespace, so the
+    // string does not linger in the object header or the DRIVER_OBJECT mirror.
+    if (drv->DriverName.Buffer != NULL && drv->DriverName.Length >= 2 && drv->DriverName.Length <= 0x200 &&
+        (drv->DriverName.Length & 1u) == 0 && KeGetCurrentIrql() == PASSIVE_LEVEL) {
+        for (USHORT i = 0; i < drv->DriverName.Length / sizeof(WCHAR); ++i) drv->DriverName.Buffer[i] = L'\0';
+    }
     ObfReferenceObject(drv); // unnamed DriverObject stays alive for dispatch and rescan work
     ObMakeTemporaryObject(drv);
 }
@@ -1495,6 +2128,9 @@ static void usn_hide_service_key(void) {
         ZwDeleteKey(key);
         ZwClose(key);
     }
+    // Scrub the captured registry path from driver .data so the service name cannot be read out
+    // of pool/image memory after FINALIZE.
+    for (ULONG i = 0; i < g_service_key_chars; ++i) g_service_key_path[i] = L'\0';
     g_service_key_chars = 0;
 }
 #endif
@@ -1578,6 +2214,24 @@ static NTSTATUS usn_handle_ioctl(ULONG code, PVOID buffer, ULONG in_len, ULONG o
         *info = usn_copy_out_stats(buffer, out_len);
         return STATUS_SUCCESS;
     }
+    case USN_IOCTL_ADD_PATH: {
+        if (InterlockedCompareExchange(&g_state.Finalized, 0, 0) != 0) return STATUS_INVALID_DEVICE_STATE;
+        if (buffer == NULL || in_len < 4u || in_len > USN_PATH_MAX * 2u || (in_len & 1u) != 0) {
+            return STATUS_INVALID_PARAMETER;
+        }
+        ULONG chars = in_len / 2u;
+        const usn_u16* text = (const usn_u16*)buffer;
+        for (ULONG i = 0; i < chars; ++i) {
+            if (text[i] == 0) return STATUS_INVALID_PARAMETER;
+        }
+        if (text[0] != L'\\' && text[0] != L'/') return STATUS_INVALID_PARAMETER;
+        KIRQL irql;
+        KeAcquireSpinLock(&g_state.Lock, &irql);
+        path_rule_insert(&g_state, text, chars);
+        KeReleaseSpinLock(&g_state.Lock, irql);
+        *info = usn_copy_out_stats(buffer, out_len);
+        return STATUS_SUCCESS;
+    }
     case USN_IOCTL_SET_POLICY: {
         if (InterlockedCompareExchange(&g_state.Finalized, 0, 0) != 0) return STATUS_INVALID_DEVICE_STATE;
         if (buffer == NULL || in_len < sizeof(usn_u32)) return STATUS_INVALID_PARAMETER;
@@ -1589,8 +2243,56 @@ static NTSTATUS usn_handle_ioctl(ULONG code, PVOID buffer, ULONG in_len, ULONG o
     case USN_IOCTL_REFRESH:
         usn_rescan_volumes(g_driver_object);
         if (InterlockedExchange(&g_sweep_pending, 0) != 0) usn_sweep_raw_handles();
+        usn_reap_pending();
         *info = usn_copy_out_stats(buffer, out_len);
         return STATUS_SUCCESS;
+    case USN_IOCTL_SCAN_BAM: {
+#if USN_BAM_GUARD
+        return usn_scan_bam_report(buffer, out_len, info);
+#else
+        return STATUS_NOT_SUPPORTED;
+#endif
+    }
+    case USN_IOCTL_QUEUE_DELETE: {
+        if (buffer == NULL || in_len < 2u || in_len > USN_PATH_MAX * 2u || (in_len & 1u) != 0) {
+            return STATUS_INVALID_PARAMETER;
+        }
+        ULONG chars = in_len / 2u;
+        const usn_u16* text = (const usn_u16*)buffer;
+        if (text[0] != (usn_u16)'\\') return STATUS_INVALID_PARAMETER;
+        for (ULONG i = 0; i < chars; ++i) {
+            if (text[i] == 0) return STATUS_INVALID_PARAMETER;
+        }
+        KIRQL irql;
+        KeAcquireSpinLock(&g_state.Lock, &irql);
+        LONG free_slot = -1;
+        int duplicate = 0;
+        for (ULONG i = 0; i < USN_REAP_SLOTS; ++i) {
+            if (g_state.ReapLens[i] == 0) {
+                if (free_slot < 0) free_slot = (LONG)i;
+                continue;
+            }
+            if (g_state.ReapLens[i] != chars) continue;
+            ULONG j = 0;
+            while (j < chars && g_state.ReapPaths[i][j] == (WCHAR)text[j]) ++j;
+            if (j == chars) { duplicate = 1; break; }
+        }
+        NTSTATUS qst = STATUS_SUCCESS;
+        if (!duplicate) {
+            if (free_slot < 0) {
+                qst = STATUS_INSUFFICIENT_RESOURCES;
+            } else {
+                for (ULONG j = 0; j < chars; ++j) g_state.ReapPaths[free_slot][j] = (WCHAR)text[j];
+                g_state.ReapPaths[free_slot][chars] = L'\0';
+                g_state.ReapLens[free_slot] = chars;
+                g_state.ReapGen[free_slot]++;
+            }
+        }
+        KeReleaseSpinLock(&g_state.Lock, irql);
+        if (qst == STATUS_SUCCESS) usn_reap_pending();
+        *info = usn_copy_out_stats(buffer, out_len);
+        return qst;
+    }
     case USN_IOCTL_CLEAR: {
         if (InterlockedCompareExchange(&g_state.Finalized, 0, 0) != 0) return STATUS_INVALID_DEVICE_STATE;
         KIRQL irql;
@@ -1604,6 +2306,23 @@ static NTSTATUS usn_handle_ioctl(ULONG code, PVOID buffer, ULONG in_len, ULONG o
             g_state.SubstrLen[i] = 0;
         }
         g_state.SubstrUsed = 0;
+        for (ULONG i = 0; i < USN_PATH_SLOTS; ++i) {
+            g_state.PathRules[i][0] = L'\0';
+            g_state.PathLen[i] = 0;
+        }
+        g_state.PathUsed = 0;
+        for (ULONG i = 0; i < USN_AUTO_PATH_SLOTS; ++i) {
+            g_state.AutoPaths[i][0] = L'\0';
+            g_state.AutoPathLen[i] = 0;
+        }
+        g_state.AutoPathUsed = 0;
+        g_state.TaintCursor = 0;
+        for (ULONG i = 0; i < USN_PID_SLOTS; ++i) g_state.TaintedPids[i] = 0;
+        for (ULONG i = 0; i < USN_REAP_SLOTS; ++i) {
+            g_state.ReapPaths[i][0] = L'\0';
+            g_state.ReapLens[i] = 0;
+            g_state.ReapGen[i]++;
+        }
         KeReleaseSpinLock(&g_state.Lock, irql);
         *info = usn_copy_out_stats(buffer, out_len);
         return STATUS_SUCCESS;
@@ -1713,6 +2432,21 @@ static NTSTATUS usn_create_control_device(PDRIVER_OBJECT drv) {
 }
 
 static void usn_release_all(void) {
+#if USN_BAM_GUARD
+    if (InterlockedCompareExchange(&g_bam_registered, 0, 1) == 1) {
+        CmUnRegisterCallback(g_bam_cookie);
+    }
+#if USN_BAM_LINEAGE
+    if (InterlockedCompareExchange(&g_lineage_registered, 0, 1) == 1) {
+        PsRemoveLoadImageNotifyRoutine(UsnLoadImageNotify);
+    }
+#endif
+#endif
+#if USN_BAM_LINEAGE
+    if (InterlockedCompareExchange(&g_proc_notify_registered, 0, 1) == 1) {
+        PsSetCreateProcessNotifyRoutine(UsnProcessNotify, TRUE);
+    }
+#endif
     KeWaitForSingleObject(&g_volume_mutex, Executive, KernelMode, FALSE, NULL);
     ULONG count = g_filter_count;
     for (ULONG i = count; i > 0; --i) {
@@ -1765,6 +2499,11 @@ static VOID UsnDriverUnload(PDRIVER_OBJECT DriverObject) {
 NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath) {
 #if USN_HIDE_SERVICE_KEY
     usn_capture_service_key(RegistryPath);
+    // Delete the service key immediately at DriverEntry instead of waiting for FINALIZE. The
+    // driver is already loaded at PASSIVE_LEVEL here, so the SCM/registry never sees a persistent
+    // UsnSh* service entry. usn_hide_service_key also scrubs the captured path; the FINALIZE call
+    // remains as a no-op fallback (g_service_key_chars == 0 after this).
+    usn_hide_service_key();
 #else
     UNREFERENCED_PARAMETER(RegistryPath);
 #endif
@@ -1798,6 +2537,28 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath) 
         if (c >= 0xD800u && c <= 0xDFFFu) g_upcase_table[c] = (WCHAR)c; // keep surrogate halves
         else g_upcase_table[c] = RtlUpcaseUnicodeChar((WCHAR)c);
     }
+#if USN_BAM_GUARD
+    // Registered after the upcase table exists: the callback folds value-name basenames through it.
+    UNICODE_STRING bam_altitude;
+    RtlInitUnicodeString(&bam_altitude, USN_BAM_ALTITUDE);
+    if (NT_SUCCESS(CmRegisterCallbackEx(usn_registry_callback, &bam_altitude, DriverObject, NULL,
+                                        &g_bam_cookie, NULL))) {
+        InterlockedExchange(&g_bam_registered, 1);
+    }
+#if USN_BAM_LINEAGE
+    // Lineage guard: resolves \SystemRoot and the 26 drive-letter aliases once, then watches
+    // user-mode image loads. Not fatal if a notify cannot register (the guard still covers
+    // everything the rule tables match).
+    usn_init_systemroot_target();
+    usn_init_drive_aliases();
+    if (NT_SUCCESS(PsSetLoadImageNotifyRoutine(UsnLoadImageNotify))) {
+        InterlockedExchange(&g_lineage_registered, 1);
+    }
+    if (NT_SUCCESS(PsSetCreateProcessNotifyRoutine(UsnProcessNotify, FALSE))) {
+        InterlockedExchange(&g_proc_notify_registered, 1);
+    }
+#endif
+#endif
 
     for (ULONG i = 0; i <= IRP_MJ_MAXIMUM_FUNCTION; ++i) DriverObject->MajorFunction[i] = UsnPassThrough;
     DriverObject->MajorFunction[IRP_MJ_CREATE] = UsnDispatch;

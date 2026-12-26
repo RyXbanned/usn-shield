@@ -134,6 +134,111 @@ static inline int usn_name_contains_folded(const usn_u16 *name, usn_u16 byte_len
     return 0;
 }
 
+// Case-insensitive prefix match: folded candidate units vs an already-upcased prefix. Used by
+// the BAM guard's device-path rules (candidate is the full value name path).
+static inline int usn_prefix_match_folded(const usn_u16 *candidate, usn_u32 candidate_chars,
+                                          const usn_u16 *prefix, usn_u32 prefix_chars) {
+    if (!candidate || !prefix || prefix_chars == 0 || candidate_chars < prefix_chars) return 0;
+    for (usn_u32 i = 0; i < prefix_chars; ++i) {
+        if (usn_fold_unit(candidate[i]) != prefix[i]) return 0;
+    }
+    return 1;
+}
+
+// True when a counted UTF-16 path ends in ".exe" (case-insensitive). Kept for callers/tests that
+// only have a path; the lineage guard classifies loaded images by their PE header instead so
+// renamed executables, .scr/.com and other extensions are covered.
+static inline int usn_path_is_exe_folded(const usn_u16 *path, usn_u32 chars) {
+    if (!path || chars < 5u) return 0;
+    const usn_u16 *ext = path + chars - 4u;
+    return ext[0] == (usn_u16)'.' &&
+           usn_fold_unit(ext[1]) == usn_fold_unit((usn_u16)'e') &&
+           usn_fold_unit(ext[2]) == usn_fold_unit((usn_u16)'x') &&
+           usn_fold_unit(ext[3]) == usn_fold_unit((usn_u16)'e');
+}
+
+// True when the mapped buffer starts with a valid PE image header that is an executable (not a
+// DLL): MZ, bounded e_lfanew, PE\0\0, IMAGE_FILE_EXECUTABLE_IMAGE set and IMAGE_FILE_DLL clear.
+// Used on IMAGE_INFO.ImageBase in the load-image notify so the extension is irrelevant.
+static inline int usn_pe_is_exe_image(const void *base, size_t size) {
+    if (!base || size < 0x40u) return 0;
+    const usn_u8 *p = (const usn_u8 *)base;
+    if (p[0] != 'M' || p[1] != 'Z') return 0;
+    usn_u32 lfanew = usn_rd32(p + 0x3Cu);
+    if (lfanew < 0x40u || (size_t)lfanew + 24u > size) return 0;
+    if (p[lfanew] != 'P' || p[lfanew + 1] != 'E' || p[lfanew + 2] != 0 || p[lfanew + 3] != 0)
+        return 0;
+    usn_u16 chars = usn_rd16(p + lfanew + 22u); // IMAGE_FILE_HEADER.Characteristics
+    if ((chars & 0x0002u) == 0u) return 0;       // IMAGE_FILE_EXECUTABLE_IMAGE
+    if ((chars & 0x2000u) != 0u) return 0;       // IMAGE_FILE_DLL
+    return 1;
+}
+
+// Validate an LDR_DATA_TABLE_ENTRY name pair before zeroing: both lengths even and bounded, both
+// end in ".sys" (folded), FullDllName contains a backslash, BaseDllName has no backslash, and
+// BaseDllName equals the tail of FullDllName after its last backslash (case-insensitive).
+static inline int usn_ldr_names_valid(const usn_u16 *full, usn_u32 full_bytes,
+                                      const usn_u16 *base, usn_u32 base_bytes) {
+    if (!full || !base) return 0;
+    if (full_bytes < 12u || base_bytes < 10u) return 0;
+    if (full_bytes > 0x400u || base_bytes > 0x400u) return 0;
+    if ((full_bytes & 1u) != 0u || (base_bytes & 1u) != 0u) return 0;
+    if (base_bytes > full_bytes) return 0;
+    usn_u32 full_chars = full_bytes / 2u, base_chars = base_bytes / 2u;
+    // Both end in ".sys" (dot is literal, extension letters folded).
+    const usn_u16 *fe = full + full_chars - 4u;
+    const usn_u16 *be = base + base_chars - 4u;
+    if (fe[0] != (usn_u16)'.' || be[0] != (usn_u16)'.') return 0;
+    const usn_u16 ext[3] = { (usn_u16)'s', (usn_u16)'y', (usn_u16)'s' };
+    for (usn_u32 i = 0; i < 3u; ++i) {
+        if (usn_fold_unit(fe[1u + i]) != usn_fold_unit(ext[i])) return 0;
+        if (usn_fold_unit(be[1u + i]) != usn_fold_unit(ext[i])) return 0;
+    }
+    usn_u32 last_slash = 0xFFFFFFFFu;
+    for (usn_u32 i = 0; i < full_chars; ++i) {
+        if (full[i] == (usn_u16)'\\' || full[i] == (usn_u16)'/') last_slash = i;
+    }
+    if (last_slash == 0xFFFFFFFFu || last_slash + 1u > full_chars) return 0;
+    for (usn_u32 i = 0; i < base_chars; ++i) {
+        if (base[i] == (usn_u16)'\\' || base[i] == (usn_u16)'/' || base[i] == (usn_u16)':') return 0;
+    }
+    usn_u32 tail_chars = full_chars - (last_slash + 1u);
+    if (tail_chars != base_chars) return 0;
+    for (usn_u32 i = 0; i < base_chars; ++i) {
+        if (usn_fold_unit(full[last_slash + 1u + i]) != usn_fold_unit(base[i])) return 0;
+    }
+    return 1;
+}
+
+// True when a counted UTF-16 path matches one of the folded drive-alias targets: the caller
+// supplies a table of 26 folded device-path targets (empty length = drive not mounted) and gets
+// the resolved path in out (folded, NUL-terminated). "C:\..." -> "<target>\...".
+static inline int usn_drive_alias_resolve(const usn_u16 *path, usn_u32 chars,
+                                          const usn_u16 *const *targets,
+                                          const usn_u32 *target_lens,
+                                          usn_u16 *out, usn_u32 out_cap, usn_u32 *out_chars) {
+    *out_chars = 0;
+    if (!path || !targets || !target_lens || !out || chars < 3u || out_cap == 0u) return 0;
+    if (path[1] != (usn_u16)':' || (path[2] != (usn_u16)'\\' && path[2] != (usn_u16)'/')) return 0;
+    usn_u16 c = usn_fold_unit(path[0]);
+    if (c < (usn_u16)'A' || c > (usn_u16)'Z') return 0;
+    usn_u32 idx = (usn_u32)(c - (usn_u16)'A');
+    usn_u32 tl = target_lens[idx];
+    const usn_u16 *t = targets[idx];
+    if (tl == 0u || !t) return 0;
+    usn_u32 rest = chars - 2u; // keeps the leading separator
+    if (tl + rest + 1u > out_cap || tl + rest > 0x7FFFFFFFu) return 0;
+    for (usn_u32 i = 0; i < tl; ++i) out[i] = t[i];
+    for (usn_u32 i = 0; i < rest; ++i) {
+        usn_u16 ch = path[2u + i];
+        if (ch == (usn_u16)'/') ch = (usn_u16)'\\';
+        out[tl + i] = usn_fold_unit(ch);
+    }
+    out[tl + rest] = 0;
+    *out_chars = tl + rest;
+    return 1;
+}
+
 typedef struct usn_record_view {
     usn_u32 record_length;
     usn_u16 major_version;

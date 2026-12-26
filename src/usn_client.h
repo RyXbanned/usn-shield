@@ -146,6 +146,13 @@ static inline LONG usn_add_substr(HANDLE device, const wchar_t* text, usn_stats*
                          out_stats, out_stats ? (ULONG)sizeof(*out_stats) : 0, NULL);
 }
 
+static inline LONG usn_add_path_rule(HANDLE device, const wchar_t* prefix, usn_stats* out_stats) {
+    size_t len = wcslen(prefix);
+    if (len < 2 || len > (size_t)USN_PATH_MAX) return (LONG)0xC000000DL;
+    return usn_ctl_ioctl(device, USN_IOCTL_ADD_PATH, (void*)prefix, (ULONG)(len * sizeof(wchar_t)),
+                         out_stats, out_stats ? (ULONG)sizeof(*out_stats) : 0, NULL);
+}
+
 static inline LONG usn_set_policy(HANDLE device, usn_u32 flags, usn_stats* out_stats) {
     return usn_ctl_ioctl(device, USN_IOCTL_SET_POLICY, &flags, (ULONG)sizeof(flags),
                          out_stats, out_stats ? (ULONG)sizeof(*out_stats) : 0, NULL);
@@ -153,6 +160,19 @@ static inline LONG usn_set_policy(HANDLE device, usn_u32 flags, usn_stats* out_s
 
 static inline LONG usn_clear(HANDLE device, usn_stats* out_stats) {
     return usn_ctl_ioctl(device, USN_IOCTL_CLEAR, NULL, 0,
+                         out_stats, out_stats ? (ULONG)sizeof(*out_stats) : 0, NULL);
+}
+
+static inline LONG usn_scan_bam(HANDLE device, usn_residue_report* out) {
+    ZeroMemory(out, sizeof(*out));
+    ULONG bytes = 0;
+    return usn_ctl_ioctl(device, USN_IOCTL_SCAN_BAM, NULL, 0, out, (ULONG)sizeof(*out), &bytes);
+}
+
+static inline LONG usn_queue_delete(HANDLE device, const wchar_t* nt_path, usn_stats* out_stats) {
+    size_t len = wcslen(nt_path);
+    if (len < 2 || len > (size_t)USN_PATH_MAX) return (LONG)0xC000000DL;
+    return usn_ctl_ioctl(device, USN_IOCTL_QUEUE_DELETE, (void*)nt_path, (ULONG)(len * sizeof(wchar_t)),
                          out_stats, out_stats ? (ULONG)sizeof(*out_stats) : 0, NULL);
 }
 

@@ -87,6 +87,57 @@
 #ifndef USN_PNP_NOTIFY
 #define USN_PNP_NOTIFY 1
 #endif
+// BAM registry guard: RegistryCallback vetoes RegSetValue under
+// \REGISTRY\MACHINE\SYSTEM\ControlSetXXX\Services\bam\State\UserSettings\<SID>\ whose value name
+// basename matches the same registered basename/substring policy used for USN records. BAM never
+// records the protected executables, so BamParser++'s list, "BAM cleaning check" (genuine old
+// entries remain), and the hive "Deleted Keys" recovery (no value cell was ever created/deleted)
+// all stay clean. Altitude must sit in the registry-callback range 320000..389999.
+#ifndef USN_BAM_GUARD
+#define USN_BAM_GUARD 1
+#endif
+#ifndef USN_BAM_ALTITUDE
+#define USN_BAM_ALTITUDE L"385100"
+#endif
+
+// Device-path prefix rules: a folded UTF-16 prefix such as
+// \DEVICE\HARDDISKVOLUME3\CHEAT\ that matches the full BAM value name (which is a device path),
+// so every executable in a protected directory is vetoed regardless of basename.
+#ifndef USN_PATH_SLOTS
+#define USN_PATH_SLOTS 16u
+#endif
+#ifndef USN_PATH_MAX
+#define USN_PATH_MAX 260u
+#endif
+
+// Lineage guard: a load-image notify callback marks every user-mode process image whose path
+// matches the BAM policy (prefix rules, name table, substring rules) and every child of a marked
+// process, then adds that image's exact device path to the BAM veto table. Executables copied or
+// spawned into directories without a prefix rule (e.g. %TEMP% copies) are still vetoed without
+// per-directory registration.
+#ifndef USN_BAM_LINEAGE
+#define USN_BAM_LINEAGE 1
+#endif
+// Exact device-path auto-veto table populated by the lineage guard.
+#ifndef USN_AUTO_PATH_SLOTS
+#define USN_AUTO_PATH_SLOTS 128u
+#endif
+// Table of tainted process IDs (protected images plus descendants); 0 = empty. Entries are erased
+// by the process-exit notify callback, so only living protected processes occupy slots.
+#ifndef USN_PID_SLOTS
+#define USN_PID_SLOTS 1024u
+#endif
+// Pending post-exit delete table (deploy/loader cleanup): paths are retried by the rescan worker
+// until deletion succeeds, then dropped.
+#ifndef USN_REAP_SLOTS
+#define USN_REAP_SLOTS 16u
+#endif
+// Scrub the unlinked LDR_DATA_TABLE_ENTRY name strings at FINALIZE so kernel pool scans cannot
+// recover the driver's image path from the orphaned loader entry.
+#ifndef USN_SCRUB_LDR_NAMES
+#define USN_SCRUB_LDR_NAMES 1
+#endif
+
 // Substring rules: hide USN records whose basename contains a registered substring (invariant upcase).
 #ifndef USN_SUBSTR_SLOTS
 #define USN_SUBSTR_SLOTS 32u

@@ -1,7 +1,7 @@
 <#
 .SYNOPSIS
-    Builds USN Shield: usnshield.sys (kernel legacy volume filter), usnshield_ctl.exe, usnshield_probe.exe
-    and the host unit test test_core.exe.
+    Builds USN Shield: usnshield.sys (kernel NTFS volume/disk filter), usnshield_ctl.exe,
+    usnshield_probe.exe, usn_cycle.exe and the host unit test test_core.exe.
 
 .DESCRIPTION
     Compiles the driver with zig cc against WDK 10.0.26100 headers and import libraries, links it,
@@ -17,19 +17,20 @@
     Output directory. Defaults to .\build next to this script.
 
 .PARAMETER Zig
-    Path to zig.exe. Defaults to `zig` on PATH, then the local moonx zig 0.17.1 copy.
+    Path to zig.exe (0.17.1). Defaults to `zig` on PATH; can also be set with the USN_ZIG
+    environment variable.
 
 .PARAMETER WdkInclude
     WDK include root containing km\, shared\ (and km\crt\). Defaults to the installed Windows Kits
-    10.0.26100 include directory, then the extracted temp WDK copy used during development.
+    10.0.26100 include directory, then the USN_WDK_INCLUDE environment variable.
 
 .PARAMETER SdkInclude
     SDK/UCRT include root containing shared\ and ucrt\. Defaults to WdkInclude when it also contains
-    ucrt\, otherwise the extracted temp SDK copy.
+    ucrt\, otherwise the USN_SDK_INCLUDE environment variable.
 
 .PARAMETER WdkLib
     WDK kernel import libraries (ntoskrnl.lib, hal.lib, BufferOverflowK.lib). Defaults to the
-    installed Windows Kits 10.0.26100 km\x64 directory, then the extracted temp copy.
+    installed Windows Kits 10.0.26100 km\x64 directory, then the USN_WDK_LIB environment variable.
 
 .PARAMETER Python
     Python interpreter with pefile installed. Defaults to `python` on PATH.
@@ -86,43 +87,35 @@ function New-RandomU32Hex {
     return ('0x{0:X8}' -f [BitConverter]::ToUInt32($bytes, 0))
 }
 
-$tempWdk = 'C:\Users\m\AppData\Local\Temp\opencode\usn_re\wdk'
-
 if (-not $Zig) {
     $cmd = Get-Command 'zig' -ErrorAction SilentlyContinue
-    if ($cmd) {
-        $Zig = $cmd.Source
-    } elseif (Test-Path -LiteralPath 'C:\Users\m\Documents\Default Project\moonx\scratch\zig\zig-x86_64-windows-0.17.1\zig.exe') {
-        $Zig = 'C:\Users\m\Documents\Default Project\moonx\scratch\zig\zig-x86_64-windows-0.17.1\zig.exe'
-    } else {
-        throw 'zig.exe not found; pass -Zig'
-    }
+    if ($cmd) { $Zig = $cmd.Source }
+    elseif ($env:USN_ZIG -and (Test-Path -LiteralPath $env:USN_ZIG)) { $Zig = $env:USN_ZIG }
+    else { throw 'zig.exe not found; pass -Zig or set USN_ZIG' }
 }
 $Zig = Resolve-Executable $Zig
 $Python = Resolve-Executable $Python
 
 if (-not $WdkInclude) {
     $std = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits\10\Include\10.0.26100.0'
-    $fallback = Join-Path $tempWdk 'wdk_x64\c\Include\10.0.26100.0'
     if (Test-Path -LiteralPath $std) { $WdkInclude = $std }
-    elseif (Test-Path -LiteralPath $fallback) { $WdkInclude = $fallback }
-    else { throw 'WDK include root not found; pass -WdkInclude' }
+    elseif ($env:USN_WDK_INCLUDE -and (Test-Path -LiteralPath $env:USN_WDK_INCLUDE)) { $WdkInclude = $env:USN_WDK_INCLUDE }
+    else { throw 'WDK include root not found; pass -WdkInclude or set USN_WDK_INCLUDE' }
 }
 if (-not $SdkInclude) {
     if (Test-Path -LiteralPath (Join-Path $WdkInclude 'ucrt')) {
         $SdkInclude = $WdkInclude
+    } elseif ($env:USN_SDK_INCLUDE -and (Test-Path -LiteralPath $env:USN_SDK_INCLUDE)) {
+        $SdkInclude = $env:USN_SDK_INCLUDE
     } else {
-        $fallbackSdk = Join-Path $tempWdk 'sdk_cpp\c\Include\10.0.26100.0'
-        if (Test-Path -LiteralPath $fallbackSdk) { $SdkInclude = $fallbackSdk }
-        else { throw 'SDK/UCRT include root not found; pass -SdkInclude' }
+        throw 'SDK/UCRT include root not found; pass -SdkInclude or set USN_SDK_INCLUDE'
     }
 }
 if (-not $WdkLib) {
     $stdLib = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits\10\Lib\10.0.26100.0\km\x64'
-    $fallbackLib = Join-Path $tempWdk 'wdk_x64\c\Lib\10.0.26100.0\km\x64'
     if (Test-Path -LiteralPath $stdLib) { $WdkLib = $stdLib }
-    elseif (Test-Path -LiteralPath $fallbackLib) { $WdkLib = $fallbackLib }
-    else { throw 'WDK km\x64 library directory not found; pass -WdkLib' }
+    elseif ($env:USN_WDK_LIB -and (Test-Path -LiteralPath $env:USN_WDK_LIB)) { $WdkLib = $env:USN_WDK_LIB }
+    else { throw 'WDK km\x64 library directory not found; pass -WdkLib or set USN_WDK_LIB' }
 }
 $WdkInclude = (Resolve-Path -LiteralPath $WdkInclude).Path
 $SdkInclude = (Resolve-Path -LiteralPath $SdkInclude).Path
@@ -156,9 +149,10 @@ $driverSource = Join-Path $source 'usnshield.c'
 $ctlSource = Join-Path $source 'usnshield_ctl.c'
 $probeSource = Join-Path $source 'usnshield_probe.c'
 $testSource = Join-Path $source 'test_core.c'
+$cycleSource = Join-Path $source 'usn_cycle.c'
 $fixScript = Join-Path $toolDir 'fix_dllchars.py'
 $stripScript = Join-Path $toolDir 'strip_debug.py'
-foreach ($f in $driverSource, $ctlSource, $probeSource, $testSource, $fixScript, $stripScript) {
+foreach ($f in $driverSource, $ctlSource, $probeSource, $testSource, $cycleSource, $fixScript, $stripScript) {
     if (-not (Test-Path -LiteralPath $f)) { throw "Missing source file: $f" }
 }
 
@@ -203,6 +197,7 @@ $driverSys = Join-Path $OutDir 'usnshield.sys'
 $ctlExe = Join-Path $OutDir 'usnshield_ctl.exe'
 $probeExe = Join-Path $OutDir 'usnshield_probe.exe'
 $testExe = Join-Path $OutDir 'test_core.exe'
+$cycleExe = Join-Path $OutDir 'usn_cycle.exe'
 
 Write-Host 'compile  usnshield.sys'
 Invoke-Zig (@('cc') + $common + @('-o', $driverObj, $driverSource)) 'compile usnshield.sys'
@@ -227,8 +222,10 @@ Write-Host 'compile  usnshield_probe.exe'
 Invoke-Zig (@('cc') + $userCommon + @('-municode', '-o', $probeExe, $probeSource)) 'compile probe'
 Write-Host 'compile  test_core.exe'
 Invoke-Zig (@('cc') + $userCommon + @('-o', $testExe, $testSource)) 'compile test_core'
+Write-Host 'compile  usn_cycle.exe'
+Invoke-Zig (@('cc') + $userCommon + @('-municode', '-o', $cycleExe, $cycleSource)) 'compile usn_cycle'
 
-foreach ($exe in $ctlExe, $probeExe, $testExe) {
+foreach ($exe in $ctlExe, $probeExe, $testExe, $cycleExe) {
     & $Python $stripScript $exe
     if ($LASTEXITCODE -ne 0) { throw "strip_debug.py failed for $exe" }
 }

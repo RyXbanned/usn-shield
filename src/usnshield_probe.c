@@ -115,6 +115,15 @@ static void print_stats(const usn_stats* s) {
            (s->policy_flags & USN_POLICY_DROP_UNICODE) ? " drop-unicode" : "",
            (s->policy_flags & USN_POLICY_HIDE_ALL) ? " hide-all" : "",
            (unsigned long long)s->policy_hidden);
+    printf("  Bam writes       : %llu registry value writes vetoed\n", (unsigned long long)s->bam_writes_blocked);
+    printf("  path rules       : %u / %u used (BAM device-path prefixes)\n",
+           (unsigned)s->path_rules_used, (unsigned)USN_PATH_SLOTS);
+    printf("  auto paths       : %u / %u used (lineage image paths, registered %llu)\n",
+           (unsigned)s->auto_paths_used, (unsigned)USN_AUTO_PATH_SLOTS,
+           (unsigned long long)s->bam_auto_paths_registered);
+    printf("  lineaged pids    : %u / %u tainted (protected images + children)\n",
+           (unsigned)s->lineaged_pids, (unsigned)USN_PID_SLOTS);
+    printf("  table rejects    : %llu\n", (unsigned long long)s->table_rejected);
 }
 
 static void path_join(wchar_t* dst, size_t cap, const wchar_t* dir, const wchar_t* name) {
