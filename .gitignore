@@ -1,0 +1,7 @@
+/build/
+/dist/
+/re/
+*.pdb
+*.obj
+__pycache__/
+*.pyc
